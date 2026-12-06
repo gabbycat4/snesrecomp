@@ -2042,6 +2042,36 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
      * cpu->S strictly above this. */
     const uint16_t s_enter = s_exit;
 
+    /* Nested IRQs inside a host-invoked interrupt handler (stop_on_rti).
+     * Square's raster chain (Final Fantasy Mystic Quest $00:B82A/$B898) ends
+     * each handler with `STA $4200 ; CLI ; WAI` and expects the next handler
+     * ($B86C/$B8DA, which save no registers) to run NESTED, returning behind
+     * the WAI so the outer handler's PLX/PLA/PLB restore the main loop. Run as
+     * a top-level interrupt after the outer RTI instead, they leaked X=$B898
+     * and DB=$00 into the main loop and the title's Mode 7 never appeared.
+     * The CPU polls IRQ before CLI clears I, so the IRQ is taken one
+     * instruction later (bsnes idleIRQ). SNESRECOMP_NESTED_IRQ=0 disables. */
+    static int s_nested_irq_on = -1;
+    if (s_nested_irq_on < 0) {
+        const char *e = getenv("SNESRECOMP_NESTED_IRQ");
+        s_nested_irq_on = !(e && e[0] == '0');
+    }
+    int nested_irqs = 0;   /* nested handlers entered; their RTIs don't end this run */
+    static int s_nested_irq_log = -1;   /* SNESRECOMP_NESTED_IRQ_LOG=N: first N events */
+    if (s_nested_irq_log < 0) {
+        const char *e = getenv("SNESRECOMP_NESTED_IRQ_LOG");
+        s_nested_irq_log = e ? atoi(e) : 0;
+    }
+    if (stop_on_rti && s_nested_irq_log > 0) {
+        extern int snes_frame_counter;
+        s_nested_irq_log--;
+        fprintf(stderr, "[nested_irq] f=%d enter handler $%06X S=$%04X V=%u H=%u inIrq=%d\n",
+                snes_frame_counter, (unsigned)entry_pc24, (unsigned)in.sp,
+                g_snes ? g_snes->vPos : 0u, g_snes ? g_snes->hPos : 0u,
+                g_snes ? (int)g_snes->inIrq : -1);
+    }
+    int cli_shadow = 0;    /* the previous instruction was CLI */
+
     /* Focused bridge trace: SNESRECOMP_IBRWATCH="lo-hi" (hex pc24). When the
      * bridge entry_pc24 is in range, log every call/ret with sp + the AOT-bounce
      * return value, to localize a tail-dispatch over-pop step by step.
@@ -2170,6 +2200,30 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          * clocks early per owed line. A no-op when the previous step was
          * interpreted. */
         snes_refresh_charge();
+        {
+            const int shadow = cli_shadow;
+            cli_shadow = 0;
+            if (stop_on_rti && s_nested_irq_on && !shadow && !in.i && !in.e &&
+                g_snes && g_snes->inIrq) {
+                if (s_nested_irq_log > 0) {
+                    extern int snes_frame_counter;
+                    s_nested_irq_log--;
+                    fprintf(stderr, "[nested_irq] f=%d TAKE at $%06X S=$%04X V=%u H=%u depth=%d\n",
+                            snes_frame_counter, (unsigned)pc_before, (unsigned)in.sp,
+                            g_snes->vPos, g_snes->hPos, nested_irqs + 1);
+                }
+                in.irqWanted = true;              /* runOpcode takes it: pushes */
+                (void)interp816_runOpcode(&in);   /* PB,PC,P; I=1 D=0; PC=[$FFEE] */
+                in.irqWanted = false;
+                nested_irqs++;
+                cpu->cycles += 8u;                /* 2 internal + 6 bus cycles */
+                cpu->master_cycles += 2u * 6u + 6u * 8u;
+                snes_refresh_charge();
+                cpu->coprocessor_master_cycles = cpu->master_cycles;
+                if (g_snes) snes_sync_master_clock(g_snes, cpu->master_cycles);
+                continue;
+            }
+        }
 #ifdef SNESRECOMP_INTERP_PROFILE
         g_interp_total_steps++;
         interp_hist_init();
@@ -3293,6 +3347,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
             steps=0;
         }
 
+        if (op == 0x58) cli_shadow = 1;   /* CLI: IRQ waits one instruction */
+
         /* WAI: halt until the host delivers NMI/IRQ. Without this yield the
          * next opcode runs immediately (waiting is never consulted), so games
          * that STZ $4200 / install a temp NMI hook / STA $4200=$81 / WAI
@@ -3308,6 +3364,30 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                 sync_interp_to_cpu(&in, cpu);
                 bridge_apu_flush(cpu);
                 return 1;
+            } else if (stop_on_rti && s_nested_irq_on && g_snes && !g_snes->inIrq) {
+                /* WAI inside a host-invoked handler: the CPU sleeps until the
+                 * IRQ line rises (FFMQ $00:B865 waits for an H-IRQ at H=928 on
+                 * the same line). Park the clock to the next H/V latch, at most
+                 * one field ahead, so the nested IRQ is taken BEHIND the WAI
+                 * with the handler's own register widths, as on hardware.
+                 * Without a latch ahead the WAI still falls through, as before. */
+                uint32_t to_irq = snes_master_clocks_until_irq(g_snes);
+                if (to_irq && to_irq <= 357368u) {
+                    cpu->master_cycles += (uint64_t)to_irq + 1u;
+                    snes_refresh_exempt();
+                    snes_sync_master_clock_parked(g_snes, cpu->master_cycles);
+                    if (g_snes->cart)
+                        cart_sync_coprocessors(g_snes->cart, cpu->master_cycles);
+                    cpu->coprocessor_master_cycles = cpu->master_cycles;
+                    if (s_nested_irq_log > 0) {
+                        extern int snes_frame_counter;
+                        s_nested_irq_log--;
+                        fprintf(stderr, "[nested_irq] f=%d WAI at $%02X:%04X parked %u clocks -> V=%u H=%u inIrq=%d\n",
+                                snes_frame_counter, (unsigned)in.k, (unsigned)in.pc,
+                                (unsigned)to_irq + 1u, g_snes->vPos, g_snes->hPos,
+                                (int)g_snes->inIrq);
+                    }
+                }
             }
         }
 
@@ -3317,7 +3397,22 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          * is for an ordinary subroutine. The interpreter has already popped
          * P/PC/PB here; host control flow deliberately discards guest PC/PB.
          * Do not continue interpreting at the placeholder return address. */
-        if (stop_on_rti && op == 0x40) {
+        if (stop_on_rti && op == 0x40 && nested_irqs > 0) {
+            nested_irqs--;               /* a nested handler returned: go on */
+            if (s_nested_irq_log > 0) {
+                extern int snes_frame_counter;
+                s_nested_irq_log--;
+                fprintf(stderr, "[nested_irq] f=%d nested RTI -> $%02X:%04X S=$%04X depth=%d\n",
+                        snes_frame_counter, (unsigned)in.k, (unsigned)in.pc,
+                        (unsigned)in.sp, nested_irqs);
+            }
+        } else if (stop_on_rti && op == 0x40) {
+            if (s_nested_irq_log > 0) {
+                extern int snes_frame_counter;
+                s_nested_irq_log--;
+                fprintf(stderr, "[nested_irq] f=%d handler RTI -> $%02X:%04X S=$%04X\n",
+                        snes_frame_counter, (unsigned)in.k, (unsigned)in.pc, (unsigned)in.sp);
+            }
             sync_interp_to_cpu(&in, cpu);
             bridge_apu_flush(cpu);
             return 1;
