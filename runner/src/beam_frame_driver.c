@@ -124,6 +124,25 @@ static void advance_parked(uint64_t until) {
   cart_sync_coprocessors(g_snes->cart, g_cpu.master_cycles);
 }
 
+/* IRQ handlers run as ordinary slices from their vector, like the NMI in the
+ * exact driver: RTI continues into the interrupted code in the same slice, and
+ * an IRQ that latches while the handler runs with I clear (CLI ... WAI) is
+ * taken by this scheduler on top of it -- a real nested interrupt frame on the
+ * guest stack. Final Fantasy Mystic Quest chains its raster handlers exactly
+ * so ($00:B82A/$B898: STA $4200 / CLI / WAI, the next handler nested inside),
+ * and some of its IRQ work never returns at all (scene changes reset S). A
+ * host-invoked handler (stop_on_rti) can do neither: the nested handler ran
+ * after the outer RTI on top of the main loop and clobbered X/DB.
+ * SNESRECOMP_IRQ_AS_SLICE=0 restores the host-invoked handler. */
+static bool irq_as_slice(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("SNESRECOMP_IRQ_AS_SLICE");
+    on = !(e && e[0] == '0');
+  }
+  return on != 0;
+}
+
 static void run_interrupt(uint32_t vector, uint64_t deadline) {
   /* The beam keeps running through the handler, as on hardware. A held beam
    * cannot satisfy a handler that polls it -- Doom's reads OPVCT to choose its
@@ -229,7 +248,7 @@ static void take_interrupt(uint32_t vector, uint64_t frame_end, bool nmi) {
   g_cpu.master_cycles += BFD_INTERRUPT_CLOCKS;
   snes_refresh_charge(); /* a refresh point inside the sequence stalls it */
   if (nmi && s_hooks && s_hooks->nmi_taken) s_hooks->nmi_taken();
-  if (nmi) {
+  if (nmi || irq_as_slice()) {
     /* The NMI handler is an ordinary slice from its vector: it stops at the
      * next refresh point like every other one and goes on in the field's
      * slices, rather than running whole to its RTI with its refresh charged
@@ -445,7 +464,14 @@ void snes_beam_frame_driver_run_frame(void) {
       break;
     if (irq_wanted()) {
       s_wai_halted = false;
-      run_interrupt(irq_vector(), frame_end);
+      if (irq_as_slice()) {
+        cpu_push_interrupt_frame_at(&g_cpu, s_resume_pc);
+        (void)run_slice_at(irq_vector(), frame_end, frame_end);
+        if (interp_bridge_lle_took_wai())
+          s_wai_halted = true;
+      } else {
+        run_interrupt(irq_vector(), frame_end);
+      }
       continue;
     }
     /* Pay the beam what it owes first: those clocks can latch the next
