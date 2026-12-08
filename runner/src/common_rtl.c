@@ -2062,8 +2062,24 @@ static void WriteVramWord(Ppu *ppu, uint16 value) {
 
 void WriteRegWord(uint16 reg, uint16 value) {
   if (reg == 0x2118) {
-    // VRAM data port: atomic word write
-    WriteVramWord(g_ppu, value);
+    /* VRAM data port. A 16-bit store is two bus writes, $2118 then $2119,
+     * and each goes through the PPU's own port: VMAIN's address remapping
+     * (bits 2-3) and its increment-after-low/high choice both apply. The old
+     * word shortcut (WriteVramWord) ignored the remap and always stepped one
+     * word, which garbled Final Fantasy Mystic Quest's menu and save-screen
+     * text tiles (words $0000-$0FFF; Mesen VRAM diff, Dec 2026).
+     * SNESRECOMP_VRAM_WORD_SHORTCUT=1 restores the shortcut. */
+    static int s_vram_shortcut = -1;
+    if (s_vram_shortcut < 0) {
+      const char *e = getenv("SNESRECOMP_VRAM_WORD_SHORTCUT");
+      s_vram_shortcut = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (s_vram_shortcut) {
+      WriteVramWord(g_ppu, value);
+      return;
+    }
+    WriteReg(0x2118, (uint8)value);
+    WriteReg(0x2119, value >> 8);
     return;
   }
   // APU port quirk: 16-bit STA $2140 transfers data via $2141 (hi)

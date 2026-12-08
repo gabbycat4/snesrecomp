@@ -3499,6 +3499,33 @@ static bool ppu_evaluateSprites(Ppu* ppu, int line) {
   return tilesFound != 0 || extra;
 }
 
+/* Debug: SNESRECOMP_VRAM_PC_LOG=lo-hi[:N] (word addresses, hex) prints the first
+ * N (default 400) writes into that range with the guest PC of the instruction
+ * (for DMA: the $420B store), VMAIN state and the value. Off by default. */
+extern uint32_t g_interp816_cur_pc;
+static void ppu_vram_pc_log(Ppu* ppu, int reg, uint16_t vramAdr, uint8_t val) {
+  static int init, left;
+  static unsigned lo, hi;
+  if (!init) {
+    init = 1;
+    const char *e = getenv("SNESRECOMP_VRAM_PC_LOG");
+    left = 0;
+    if (e && sscanf(e, "%x-%x", &lo, &hi) == 2) {
+      const char *c = strchr(e, ':');
+      left = c ? atoi(c + 1) : 400;
+    }
+  }
+  if (left <= 0) return;
+  vramAdr &= 0x7fff;
+  if (vramAdr < lo || vramAdr > hi) return;
+  left--;
+  extern int snes_frame_counter;
+  fprintf(stderr, "[vram_pc] f=%d pc=$%06X $21%02X word=$%04X val=$%02X ptr=$%04X inc=%u onHigh=%d remap=%d\n",
+          snes_frame_counter, (unsigned)g_interp816_cur_pc, reg, vramAdr, val,
+          ppu->vramPointer, (unsigned)ppu->vramIncrement, ppu->vramIncrementOnHigh ? 1 : 0,
+          ppu->vramRemapMode);
+}
+
 static uint16_t ppu_getVramRemap(Ppu* ppu) {
   uint16_t adr = ppu->vramPointer;
   switch(ppu->vramRemapMode) {
@@ -4302,6 +4329,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
     case 0x18: {
       // TODO: vram access during rendering (also cgram and oam)
       uint16_t vramAdr = ppu_getVramRemap(ppu);
+      ppu_vram_pc_log(ppu, 0x18, vramAdr, val);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0xff00) | val;
       ppu->vramWriteCount++;
       // $2118 == low byte of word; byte_addr = word << 1.
@@ -4320,6 +4348,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
     }
     case 0x19: {
       uint16_t vramAdr = ppu_getVramRemap(ppu);
+      ppu_vram_pc_log(ppu, 0x19, vramAdr, val);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0x00ff) | (val << 8);
       ppu->vramWriteCount++;
       // $2119 == high byte of word; byte_addr = (word << 1) + 1.
