@@ -265,10 +265,33 @@ static int bridge_is_idle_poll(uint32_t pc24) {
  * replayed at all, and neither is a frame whose HDMA writes the WRAM data
  * port: that is the one device that can change the polled byte without the
  * CPU, and interpreted, the poll would see it. */
+/* gabbycat4: an armed H/V IRQ no longer refuses the replay when the host
+ * scheduler publishes the next latch clock (interp_bridge_set_irq_deadline):
+ * the replay then stops at the first step boundary at or after that latch --
+ * where the spinning loop would sample it -- syncs the beam (which latches the
+ * IRQ) and hands the step back to the interpreter loop, whose IRQ check takes
+ * it. Games that wait on a WRAM flag with I clear and a raster IRQ armed all
+ * field (Final Fantasy Mystic Quest) need this. SNESRECOMP_IDLE_POLL_IRQ_CAP=0
+ * restores the old refusal. Returns the latch clock, 0 = none usable. */
+static uint64_t (*s_irq_next_latch)(void);   /* defined below */
+static int s_idle_irq_cap_on = -1;
+unsigned long long g_idle_replays = 0, g_idle_replay_steps = 0,
+                   g_idle_replays_irq_capped = 0;
+static uint64_t bridge_idle_irq_cap(void) {
+    if (s_idle_irq_cap_on < 0) {
+        const char *e = getenv("SNESRECOMP_IDLE_POLL_IRQ_CAP");
+        s_idle_irq_cap_on = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (!s_idle_irq_cap_on || !s_irq_next_latch || !g_snes || g_snes->inIrq)
+        return 0;
+    return s_irq_next_latch();
+}
+
 static int bridge_idle_replay_allowed(const Interp816 *in, long period) {
     if (period <= 0 || period > 32 || !g_snes)
         return 0;
-    if (!in->i && (g_snes->hIrqEnabled || g_snes->vIrqEnabled)) return 0;
+    if (!in->i && (g_snes->hIrqEnabled || g_snes->vIrqEnabled) &&
+        !bridge_idle_irq_cap()) return 0;
     if (g_snes->cart && (g_snes->cart->superfx || g_snes->cart->cx4 ||
                          g_snes->cart->sa1))
         return 0;
@@ -2527,7 +2550,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
             now.continuous_read_epoch=s_interp_continuous_read_epoch;
             now.idle_live_epoch=s_interp_idle_live_epoch;
             now.volatile_read_epoch=s_interp_volatile_read_epoch;
-            int idle_seen = 0;
+            int idle_seen = 0, idle_irq_continue = 0;
             unsigned qb;
             {
                 const uint64_t k = 0x9E3779B97F4A7C15ull;
@@ -2579,16 +2602,23 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                         /* Equal endpoint flags do not prove I stayed set:
                          * SEI / poll / CLI can recur at a masked phase while
                          * an armed timer is observable elsewhere in the cycle. */
-                        if (idle && !(irq_unmasked &&
-                            (g_snes->hIrqEnabled || g_snes->vIrqEnabled))) {
+                        const int irq_armed = irq_unmasked &&
+                            (g_snes->hIrqEnabled || g_snes->vIrqEnabled);
+                        const uint64_t irq_cap = irq_armed ? bridge_idle_irq_cap() : 0;
+                        /* No progress possible before the latch: interpret. */
+                        if (idle && irq_armed && irq_cap &&
+                            cpu->master_cycles >= irq_cap)
+                            idle = 0;
+                        if (idle && !(irq_armed && !irq_cap)) {
                             const int apu_pending =
                                 rtl_apu_extended_frame_timing() ||
                                 !interp_bridge_use_absolute_apu_timeline(
                                     rtl_apu_frame_timeline_active(),
                                     cart_has_sa1(g_snes->cart), false);
                             const QuiescentState *at = &qring[first & 63];
-                            int capped = 0;
-                            for (long j = 0;; j++) {
+                            int capped = 0, irq_stop = 0;
+                            long j;
+                            for (j = 0;; j++) {
                                 const long e = (first + j % period) & 63;
                                 at = &qring[e];
                                 /* The checks the interpreted loop makes before
@@ -2597,6 +2627,10 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                                 if (steps + j >= step_cap) { capped = 1; break; }
                                 if (cpu->master_cycles >= s_lle_master_deadline)
                                     break;
+                                if (irq_cap && cpu->master_cycles >= irq_cap) {
+                                    irq_stop = 1;
+                                    break;
+                                }
                                 g_interp_bridge_steps++;
                                 cpu->cycles += idle_cost[e].cyc;
                                 cpu->master_cycles += idle_cost[e].master;
@@ -2621,9 +2655,20 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                             snes_sync_master_clock(g_snes, cpu->master_cycles);
                             if (g_snes->cart)
                                 cart_sync_coprocessors(g_snes->cart, cpu->master_cycles);
+                            g_idle_replays++;
+                            g_idle_replay_steps += (unsigned long long)j;
                             if (capped) {
                                 steps = step_cap;
                                 goto idle_replay_step_cap;
+                            }
+                            if (irq_stop) {
+                                /* Back to the loop top at the replayed PC: its
+                                 * IRQ check sees the latch the sync above
+                                 * walked, exactly as after spinning. */
+                                g_idle_replays_irq_capped++;
+                                steps += j;
+                                idle_irq_continue = 1;
+                                break;
                             }
                             lle_resume_set(at->pc, INTERP_RESUME_SITE_DEADLINE, in.sp);
                             sync_interp_to_cpu(&in, cpu);
@@ -2659,6 +2704,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                     break;
                 }
             }
+            if (idle_irq_continue)
+                continue;   /* gabbycat4: IRQ-capped idle replay */
             {
                 const unsigned qs = (unsigned)(steps & 63);
                 if (qslot_bucket[qs] != 0xFF)
