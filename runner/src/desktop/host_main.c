@@ -1771,6 +1771,83 @@ static void PrepareHdOsd(const SnesHdFrame *hd,int width,int height) {
  * g_frozen_frame) without presenting it. */
 static bool g_compose_only;
 static uint8_t g_compose_only_buffer[kSnesDesktopMaxFrameWidth * 4 * 480];
+/* gabbycat4: picture log. Every presented picture's time (after the present
+ * returned) and the field it belongs to. At exit: how many pictures each field
+ * got and how even the picture intervals were (the 240 Hz check: 4 per field,
+ * one refresh apart). SNESRECOMP_PICTURE_LOG=<file> also writes every picture
+ * as CSV (picture,frame,seconds,interval_ms,alpha). Up to 1M pictures. */
+typedef struct { double t; uint32 frame; float alpha; } PictureRow;
+static PictureRow *g_pictures;
+static size_t g_picture_n;
+enum { kPictureCap = 1u << 20 };
+static void PictureNote(uint32 frame) {
+  if (!g_pictures) {
+    g_pictures = (PictureRow *)malloc(sizeof(PictureRow) * kPictureCap);
+    if (!g_pictures) return;
+  }
+  if (g_picture_n >= kPictureCap) return;
+  PictureRow *r = &g_pictures[g_picture_n++];
+  r->t = MonotonicSeconds();
+  r->frame = frame;
+  r->alpha = (float)g_present_alpha;
+}
+static int PictureCmpDouble(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return x < y ? -1 : x > y;
+}
+static void PictureReport(double presentation_hz) {
+  if (!g_pictures || g_picture_n < 3) return;
+  const size_t n = g_picture_n;
+  /* Skip the first 2 s (window, audio and VSync settling). */
+  const double t0 = g_pictures[0].t + 2.0;
+  unsigned long long per_field[10] = {0};
+  size_t i = 0;
+  while (i < n && g_pictures[i].t < t0) ++i;
+  size_t first = i;
+  while (i < n) {
+    size_t j = i;
+    while (j < n && g_pictures[j].frame == g_pictures[i].frame) ++j;
+    size_t k = j - i;
+    per_field[k > 9 ? 9 : k]++;
+    i = j;
+  }
+  size_t m = n - first;
+  double *iv = m > 1 ? (double *)malloc(sizeof(double) * m) : NULL;
+  size_t ni = 0;
+  for (size_t k = first + 1; iv && k < n; ++k) iv[ni++] = 1000.0 * (g_pictures[k].t - g_pictures[k - 1].t);
+  double period = presentation_hz > 0 ? 1000.0 / presentation_hz : 0;
+  unsigned long long late = 0, early = 0;
+  if (iv && ni) {
+    for (size_t k = 0; k < ni; ++k) {
+      if (period > 0 && iv[k] > 1.5 * period) ++late;
+      if (period > 0 && iv[k] < 0.5 * period) ++early;
+    }
+    qsort(iv, ni, sizeof(double), PictureCmpDouble);
+    fprintf(stderr, "[pictures] %zu pictures after the first 2 s, target %.3f/s (%.3f ms): "
+                    "interval median %.3f ms, p1 %.3f, p99 %.3f, max %.3f; "
+                    "over 1.5 periods: %llu, under 0.5: %llu\n",
+            m, presentation_hz, period, iv[ni / 2], iv[ni / 100], iv[ni - 1 - ni / 100],
+            iv[ni - 1], late, early);
+  }
+  fprintf(stderr, "[pictures] fields by pictures shown: 0:%llu 1:%llu 2:%llu 3:%llu 4:%llu "
+                  "5:%llu 6:%llu 7:%llu 8:%llu 9+:%llu\n",
+          per_field[0], per_field[1], per_field[2], per_field[3], per_field[4], per_field[5],
+          per_field[6], per_field[7], per_field[8], per_field[9]);
+  free(iv);
+  const char *path = HostGetenv("PICTURE_LOG");
+  if (path && *path) {
+    FILE *f = fopen(path, "w");
+    if (f) {
+      fprintf(f, "picture,frame,seconds,interval_ms,alpha\n");
+      for (size_t k = 0; k < n; ++k)
+        fprintf(f, "%zu,%u,%.6f,%.3f,%.3f\n", k, g_pictures[k].frame, g_pictures[k].t - g_pictures[0].t,
+                k ? 1000.0 * (g_pictures[k].t - g_pictures[k - 1].t) : 0.0, g_pictures[k].alpha);
+      fclose(f);
+      fprintf(stderr, "[pictures] wrote %zu rows to %s\n", n, path);
+    }
+  }
+}
+
 static void DrawPpuFrameWithPerf(void) {
   HostProfileToken profile_start = ProfileStart();
   if (g_game->present_frame) {
@@ -5951,7 +6028,7 @@ error_reading:;
       g_present_alpha = 1;
       if (snes_savestate_menu_is_open()) PresentFrozenWithOverlay();
       else DrawPpuFrameWithPerf();
-      ++presentations;
+      ++presentations; PictureNote(frameCtr);
       continue;
     }
 #endif /* SNES_HAS_LOBBY_CLIENT */
@@ -5989,7 +6066,7 @@ error_reading:;
           g_present_alpha = presentation_hz != g_simulation_hz
               ? snes_host_clock_alpha(&video_clock, presented_at) : 1;
           if (g_emu.state) PresentInbetween(); else DrawPpuFrameWithPerf();
-          ++presentations;
+          ++presentations; PictureNote(frameCtr);
           /* Count deadlines at dispatch, not after the render/upload cost:
            * crossing the next deadline while drawing does not consume it. */
           snes_host_clock_presentation_done(&video_clock, presented_at);
@@ -6020,7 +6097,7 @@ error_reading:;
       double presented_at = MonotonicSeconds();
       g_present_alpha = 1;
       DrawPpuFrameWithPerf();
-      ++presentations;
+      ++presentations; PictureNote(frameCtr);
       snes_host_clock_presentation_done(&video_clock, presented_at);
     }
 
@@ -6300,7 +6377,7 @@ error_reading:;
         double presented_at = MonotonicSeconds();
         g_present_alpha = g_tv_mode && !paced_custom ? 1 : snes_host_clock_alpha(&video_clock, presented_at);
         PresentInbetween();
-        ++presentations;
+        ++presentations; PictureNote(frameCtr);
         snes_host_clock_presentation_done(&video_clock, presented_at);
         if (g_tv_mode && !paced_custom) TvVSyncLock(&video_clock, paced_realtime, paced_custom);
       }
@@ -6311,7 +6388,7 @@ error_reading:;
       g_present_alpha = paced_custom && presentation_hz != g_simulation_hz
           ? snes_host_clock_alpha(&video_clock, presented_at) : 1;
       DrawPpuFrameWithPerf();
-      ++presentations;
+      ++presentations; PictureNote(frameCtr);
       snes_host_clock_presentation_done(&video_clock, presented_at);
       TvVSyncLock(&video_clock, paced_realtime, paced_custom);
     }
@@ -6349,6 +6426,7 @@ error_reading:;
   lua_bridge_shutdown();
   HeadlessCapture_Finish();
   host_report_breadcrumb("exit: %s after %u frames", exit_reason, frameCtr);
+  PictureReport(presentation_hz);
   host_report_breadcrumb("video totals: simulations=%u presentations=%llu seconds=%.3f",
                          frameCtr, (unsigned long long)presentations,
                          run_end - run_start);
