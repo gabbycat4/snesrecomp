@@ -4407,8 +4407,15 @@ static struct {
   unsigned long long event_joins[8], event_joins_other;
   double event_waited;
   unsigned long long deferrals;   /* loop passes that left events queued */
+  /* gabbycat4: slow-field histogram (> 8 / 12 / 16.7 / 25 ms) and a live line
+   * for each job over one 60 Hz field (first 40), to find spikes. */
+  unsigned long long slow[4];
+  unsigned slow_lines;
 } g_emu;
 
+extern unsigned long long g_interp_bridge_steps;   /* interp_bridge.c */
+extern unsigned long long g_idle_replay_steps;     /* interp_bridge.c (gabbycat4) */
+static unsigned long long s_emu_job_steps, s_emu_job_replayed;
 static int SDLCALL EmuWorkerMain(void *unused) {
   (void)unused;
   if (g_game->pin_thread) g_game->pin_thread(1);   /* a core of its own */
@@ -4416,10 +4423,14 @@ static int SDLCALL EmuWorkerMain(void *unused) {
     EMU_SEM_WAIT(g_emu.go);
     if (g_emu.quit) break;
     double t = MonotonicSeconds();
+    const unsigned long long steps0 = g_interp_bridge_steps,
+                             replay0 = g_idle_replay_steps;
     g_audio_producer_active = g_emu.audio;   /* thread-local: this thread */
     RtlRunFrame(g_emu.word);
     g_audio_producer_active = false;
     g_emu.seconds = MonotonicSeconds() - t;
+    s_emu_job_replayed = g_idle_replay_steps - replay0;
+    s_emu_job_steps = g_interp_bridge_steps - steps0 - s_emu_job_replayed;
     EMU_SEM_POST(g_emu.done);
   }
   return 0;
@@ -4447,6 +4458,16 @@ static void EmuJoined(void) {
   ++g_emu.jobs;
   g_emu.total += g_emu.seconds;
   if (g_emu.seconds > g_emu.max) g_emu.max = g_emu.seconds;
+  {
+    static const double kSlow[4] = {0.008, 0.012, 1.0 / 60.0, 0.025};
+    for (int i = 0; i < 4; ++i)
+      if (g_emu.seconds > kSlow[i]) ++g_emu.slow[i];
+    if (g_emu.seconds > 0.012 && g_emu.slow_lines < 80) {
+      ++g_emu.slow_lines;
+      fprintf(stderr, "[second-core] slow job %llu: %.2f ms, interpreted %llu, replayed %llu\n",
+              g_emu.jobs, 1000.0 * g_emu.seconds, s_emu_job_steps, s_emu_job_replayed);
+    }
+  }
 }
 
 static void EmuJoin(void) {
@@ -4492,6 +4513,8 @@ static void EmuStop(void) {
             g_emu.waits, 1000.0 * g_emu.waited, 1000.0 * g_emu.event_waited);
     fprintf(stderr, "[second-core] event passes deferred until the guest was idle: %llu\n",
             g_emu.deferrals);
+    fprintf(stderr, "[second-core] jobs over 8 ms: %llu, 12 ms: %llu, 16.7 ms: %llu, 25 ms: %llu\n",
+            g_emu.slow[0], g_emu.slow[1], g_emu.slow[2], g_emu.slow[3]);
     for (int i = 0; i < 8 && g_emu.event_joins[i]; ++i)
       fprintf(stderr, "[second-core] early joins for event type 0x%x: %llu\n",
               g_emu.event_type[i], g_emu.event_joins[i]);
