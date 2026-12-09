@@ -217,6 +217,11 @@ void snes_set_master_clock_charge_hook(SnesMasterClockChargeHook hook) {
   s_master_clock_charge_hook = hook;
 }
 
+static SnesMasterClockSyncFilter s_master_clock_sync_filter;
+void snes_set_master_clock_sync_filter(SnesMasterClockSyncFilter filter) {
+  s_master_clock_sync_filter = filter;
+}
+
 void snes_set_wram_write_log_hook(SnesWramWriteLogHook hook) {
   s_wram_write_log_hook = hook;
 }
@@ -845,6 +850,8 @@ static void snes_sync_clock(Snes *snes, uint64_t master_clock, bool executing,
 }
 
 void snes_sync_master_clock(Snes *snes, uint64_t master_clock) {
+  /* gabbycat4 faster CPU: the beam sees the CPU clock's view (common_rtl.h). */
+  if (s_master_clock_sync_filter) master_clock = s_master_clock_sync_filter(master_clock);
   snes_sync_clock(snes, master_clock, true, true);
 }
 
@@ -853,6 +860,7 @@ void snes_sync_master_clock_parked(Snes *snes, uint64_t master_clock) {
 }
 
 void snes_sync_master_clock_boundary(Snes *snes, uint64_t master_clock) {
+  if (s_master_clock_sync_filter) master_clock = s_master_clock_sync_filter(master_clock);
   snes_sync_clock(snes, master_clock, true, false);
 }
 

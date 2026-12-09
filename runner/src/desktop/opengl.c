@@ -40,6 +40,7 @@
 #include "config.h"
 #include "display_aspect.h"
 #include "hd_gpu.h"
+#include "opengl.h"
 #include "headless_capture.h"
 #include "host_report.h"
 #include "present_shader.h"
@@ -356,7 +357,9 @@ static void OpenGLRenderer_Reconfigure(void) {
   LoadShaderFromConfig();
 }
 
+static void LayersDestroy(void);
 static void OpenGLRenderer_Destroy(void) {
+  LayersDestroy();
   SnesHdGpuDestroy(g_hd_gpu); g_hd_gpu = NULL; g_hd_tried = false;
   if (g_hd_surface_osd) glDeleteTextures(1, &g_hd_surface_osd);
   g_hd_surface_osd = 0;
@@ -460,8 +463,339 @@ static bool DrawScreenshotFlash(double elapsed_seconds) {
   return true;
 }
 
+/* ── gabbycat4: GPU layers (see opengl.h) ─────────────────────────────── */
+enum { kLayerSlots = 64, kLayerMaxScale = 8 };
+static struct {
+  GLuint tex; int w, h, cap_w, cap_h, kind; unsigned long long version; bool used;
+} g_lt[kLayerSlots];
+static unsigned long long g_l_reallocs, g_l_slow;   /* texture (re)allocations; composes > 2 ms */
+static double g_l_compose_ms, g_l_compose_max_ms;
+static GLuint g_l_prog[3], g_l_vao, g_l_lut, g_l_scene_fbo, g_l_scene_tex,
+              g_l_sprite_fbo, g_l_sprite_tex, g_l_depth;
+static int g_l_fbo_w, g_l_fbo_h;
+static unsigned long long g_l_lut_version = ~0ull;
+static bool g_l_tried, g_l_ok, g_l_env_read, g_l_env_off;
+static bool g_tv;   /* gabbycat4 TV mode: whole-number scaling, no linear filter */
+static bool g_tv_fill;   /* TV mode, but fill the screen (no whole-number scaling) */
+void snesrecomp_opengl_set_tv(int on) { g_tv = on != 0; }
+void snesrecomp_opengl_set_tv_fill(int on) { g_tv_fill = on != 0; }
+static const SnesGpuLayerFrame *g_l_frame;
+static int g_l_native_w, g_l_native_h;     /* sticky while a port uses layers */
+static unsigned long long g_l_pictures, g_l_uploads, g_l_bytes;
+
+static GLuint LayerProgram(const char *fs_code) {
+  static const char *vs_code = "#version 330 core\n" CODE(
+    uniform vec4 rect; uniform vec2 target;
+    void main(void) {
+      vec2 c = vec2((gl_VertexID & 1) != 0 ? rect.z : rect.x,
+                    (gl_VertexID & 2) != 0 ? rect.w : rect.y);
+      gl_Position = vec4(c / target * 2.0 - 1.0, 0.0, 1.0);
+    }
+  );
+  GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER);
+  glShaderSource(vs, 1, &vs_code, NULL); glCompileShader(vs);
+  glShaderSource(fs, 1, &fs_code, NULL); glCompileShader(fs);
+  GLint ok = 0; char log[512];
+  glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+  if (!ok) { glGetShaderInfoLog(fs, sizeof log, NULL, log); fprintf(stderr, "[gpu-layers] shader: %s\n", log); }
+  GLuint p = glCreateProgram();
+  glAttachShader(p, vs); glAttachShader(p, fs); glLinkProgram(p);
+  glDeleteShader(vs); glDeleteShader(fs);
+  glGetProgramiv(p, GL_LINK_STATUS, &ok);
+  if (!ok) { glGetProgramInfoLog(p, sizeof log, NULL, log); fprintf(stderr, "[gpu-layers] link: %s\n", log); glDeleteProgram(p); return 0; }
+  return p;
+}
+
+static bool LayersInit(void) {
+  if (g_l_tried) return g_l_ok;
+  g_l_tried = true;
+  /* Texel of this layer under the fragment: (fragment - origin) / scale. */
+  #define LAYER_TEXEL "ivec2 t = (ivec2(gl_FragCoord.xy) - origin) / scale;" \
+    "if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, size))) discard;"
+  static const char *sprite_fs = "#version 330 core\n"
+    "uniform usampler2D tex; uniform ivec2 origin, size; uniform int scale;\n"
+    "out uvec2 result;\n"
+    "void main(void) {" LAYER_TEXEL
+    "  uvec2 v = texelFetch(tex, t, 0).rg;"
+    "  if ((v.r & 0x8000u) == 0u) discard;"
+    "  result = v;"
+    "  gl_FragDepth = (float(v.g & 0xfffu) + 0.5) / 4096.0;"
+    "}\n";
+  static const char *scene_fs = "#version 330 core\n"
+    "uniform usampler2D tex; uniform sampler2D lut; uniform ivec2 origin, size;\n"
+    "uniform int scale, composite;\n"
+    "out vec4 result;\n"
+    "void main(void) {" LAYER_TEXEL
+    "  uvec2 v = texelFetch(tex, t, 0).rg;"
+    "  if ((v.r & 0x8000u) == 0u) discard;"
+    "  uint z = composite != 0 ? ((v.g & 0xf000u) | 0xffeu) : v.g;"
+    "  uint c = v.r & 0x7fffu;"
+    "  result = vec4(texelFetch(lut, ivec2(int(c & 255u), int(c >> 8u)), 0).rgb, 1.0);"
+    "  gl_FragDepth = (float(z) + 1.0) / 65537.0;"
+    "}\n";
+  static const char *overlay_fs = "#version 330 core\n"
+    "uniform sampler2D tex; uniform ivec2 origin, size; uniform int scale;\n"
+    "out vec4 result;\n"
+    "void main(void) {" LAYER_TEXEL
+    "  vec4 c = texelFetch(tex, t, 0);"
+    "  if (c.a < 0.5) discard;"
+    "  result = vec4(c.rgb, 1.0);"
+    "  gl_FragDepth = 1.0;"
+    "}\n";
+  #undef LAYER_TEXEL
+  g_l_prog[kSnesGpuLayerScene] = LayerProgram(scene_fs);
+  g_l_prog[kSnesGpuLayerSprite] = LayerProgram(sprite_fs);
+  g_l_prog[kSnesGpuLayerOverlay] = LayerProgram(overlay_fs);
+  if (!g_l_prog[0] || !g_l_prog[1] || !g_l_prog[2]) return false;
+  glGenVertexArrays(1, &g_l_vao);
+  glGenTextures(1, &g_l_lut);
+  glBindTexture(GL_TEXTURE_2D, g_l_lut);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 128, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
+  g_l_ok = true;
+  fprintf(stderr, "[gpu-layers] ready\n");
+  return true;
+}
+
+static void LayersDestroy(void) {
+  for (int i = 0; i < kLayerSlots; ++i) if (g_lt[i].used) glDeleteTextures(1, &g_lt[i].tex);
+  memset(g_lt, 0, sizeof g_lt);
+  for (int i = 0; i < 3; ++i) if (g_l_prog[i]) glDeleteProgram(g_l_prog[i]);
+  memset(g_l_prog, 0, sizeof g_l_prog);
+  if (g_l_vao) glDeleteVertexArrays(1, &g_l_vao);
+  if (g_l_lut) glDeleteTextures(1, &g_l_lut);
+  if (g_l_scene_fbo) glDeleteFramebuffers(1, &g_l_scene_fbo);
+  if (g_l_sprite_fbo) glDeleteFramebuffers(1, &g_l_sprite_fbo);
+  if (g_l_scene_tex) glDeleteTextures(1, &g_l_scene_tex);
+  if (g_l_sprite_tex) glDeleteTextures(1, &g_l_sprite_tex);
+  if (g_l_depth) glDeleteRenderbuffers(1, &g_l_depth);
+  g_l_vao = g_l_lut = g_l_scene_fbo = g_l_sprite_fbo = g_l_scene_tex = g_l_sprite_tex = g_l_depth = 0;
+  g_l_fbo_w = g_l_fbo_h = 0; g_l_lut_version = ~0ull; g_l_tried = g_l_ok = false;
+}
+
+static bool LayersTargets(int w, int h) {
+  if (w == g_l_fbo_w && h == g_l_fbo_h) return true;
+  if (!g_l_scene_fbo) {
+    glGenFramebuffers(1, &g_l_scene_fbo); glGenFramebuffers(1, &g_l_sprite_fbo);
+    glGenTextures(1, &g_l_scene_tex); glGenTextures(1, &g_l_sprite_tex);
+    glGenRenderbuffers(1, &g_l_depth);
+  }
+  glBindTexture(GL_TEXTURE_2D, g_l_scene_tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+  glBindTexture(GL_TEXTURE_2D, g_l_sprite_tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16UI, w, h, 0, GL_RG_INTEGER, GL_UNSIGNED_SHORT, NULL);
+  glBindRenderbuffer(GL_RENDERBUFFER, g_l_depth);
+  glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+  glBindFramebuffer(GL_FRAMEBUFFER, g_l_scene_fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_l_scene_tex, 0);
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_l_depth);
+  bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  glBindFramebuffer(GL_FRAMEBUFFER, g_l_sprite_fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_l_sprite_tex, 0);
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_l_depth);
+  ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (!ok) { fprintf(stderr, "[gpu-layers] framebuffer %dx%d incomplete; layers off\n", w, h); g_l_ok = false; return false; }
+  g_l_fbo_w = w; g_l_fbo_h = h;
+  return true;
+}
+
+/* Bind the texture of layer L (upload when its slot holds something else). */
+static bool LayerTexture(const SnesGpuLayer *L) {
+  if (L->slot >= kLayerSlots || L->width <= 0 || L->height <= 0 || !L->texels) return false;
+  typeof(g_lt[0]) *t = &g_lt[L->slot];
+  if (!t->used) { glGenTextures(1, &t->tex); t->used = true; t->w = t->h = t->cap_w = t->cap_h = 0; t->version = ~0ull; t->kind = -1; }
+  glBindTexture(GL_TEXTURE_2D, t->tex);
+  if (t->version == L->version && t->w == L->width && t->h == L->height && t->kind == L->kind)
+    return true;
+  const bool argb = L->kind == kSnesGpuLayerOverlay;
+  /* Storage only grows (rounded up), so a layer whose size changes every
+   * field (sprite groups) does not make the driver reallocate and wait.
+   * The shader reads only width x height (the "size" uniform). */
+  if (L->width > t->cap_w || L->height > t->cap_h || (t->kind == kSnesGpuLayerOverlay) != argb || t->kind < 0) {
+    int cw = (L->width > t->cap_w ? L->width : t->cap_w + 0), ch = (L->height > t->cap_h ? L->height : t->cap_h);
+    if ((t->kind == kSnesGpuLayerOverlay) != argb || t->kind < 0) { cw = L->width; ch = L->height; }
+    cw = (cw + 63) & ~63; ch = (ch + 63) & ~63;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (argb) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, cw, ch, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
+    else glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16UI, cw, ch, 0, GL_RG_INTEGER, GL_UNSIGNED_SHORT, NULL);
+    t->cap_w = cw; t->cap_h = ch; ++g_l_reallocs;
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, L->stride);
+  if (argb) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, L->width, L->height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, L->texels);
+  else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, L->width, L->height, GL_RG_INTEGER, GL_UNSIGNED_SHORT, L->texels);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  t->w = L->width; t->h = L->height; t->kind = L->kind; t->version = L->version;
+  ++g_l_uploads; g_l_bytes += (unsigned long long)L->width * L->height * 4;
+  return true;
+}
+
+static void LayerDraw(GLuint prog, const SnesGpuLayer *L, int scale, int w, int h, int composite) {
+  static GLuint cached[3];
+  static GLint loc[3][8];   /* tex origin size scale composite lut target rect */
+  int k = prog == g_l_prog[0] ? 0 : prog == g_l_prog[1] ? 1 : 2;
+  if (cached[k] != prog) {
+    static const char *names[8] = {"tex", "origin", "size", "scale", "composite", "lut", "target", "rect"};
+    for (int i = 0; i < 8; ++i) loc[k][i] = glGetUniformLocation(prog, names[i]);
+    cached[k] = prog;
+  }
+  glUseProgram(prog);
+  glUniform1i(loc[k][0], 0);
+  glUniform2i(loc[k][1], L->x, L->y);
+  glUniform2i(loc[k][2], L->width, L->height);
+  glUniform1i(loc[k][3], scale);
+  if (loc[k][4] >= 0) glUniform1i(loc[k][4], composite);
+  if (loc[k][5] >= 0) glUniform1i(loc[k][5], 1);
+  glUniform2f(loc[k][6], (float)w, (float)h);
+  glUniform4f(loc[k][7], (float)L->x, (float)L->y,
+              (float)L->x + (float)L->width * scale, (float)L->y + (float)L->height * scale);
+  if (L->clip_x1 > L->clip_x0 && L->clip_y1 > L->clip_y0) {
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(L->clip_x0, L->clip_y0, L->clip_x1 - L->clip_x0, L->clip_y1 - L->clip_y0);
+  } else glDisable(GL_SCISSOR_TEST);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+/* Compose the submitted layers into the scene texture. */
+static bool LayersComposeInner(const SnesGpuLayerFrame *f);
+static bool LayersCompose(const SnesGpuLayerFrame *f) {
+  double t0 = MonotonicSeconds();
+  bool ok = LayersComposeInner(f);
+  double ms = 1000.0 * (MonotonicSeconds() - t0);
+  g_l_compose_ms += ms;
+  if (ms > g_l_compose_max_ms) g_l_compose_max_ms = ms;
+  if (ms > 2.0) ++g_l_slow;
+  return ok;
+}
+static bool LayersComposeInner(const SnesGpuLayerFrame *f) {
+  const int scale = f->scale, w = f->native_w * scale, h = f->native_h * scale;
+  if (!LayersInit() || scale < 1 || scale > kLayerMaxScale || w <= 0 || h <= 0 || !f->lut ||
+      !LayersTargets(w, h))
+    return false;
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, g_l_lut);
+  if (f->lut_version != g_l_lut_version) {
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 128, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, f->lut);
+    g_l_lut_version = f->lut_version;
+    ++g_l_uploads; g_l_bytes += 256 * 128 * 4;
+  }
+  glActiveTexture(GL_TEXTURE0);
+  glBindVertexArray(g_l_vao);
+  glDisable(GL_BLEND);
+  glDisable(GL_SCISSOR_TEST);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glEnable(GL_DEPTH_TEST);
+  glDepthMask(GL_TRUE);
+  glViewport(0, 0, w, h);
+  bool sprites = false;
+  for (unsigned i = 0; i < f->count; ++i) sprites |= f->layers[i].kind == kSnesGpuLayerSprite;
+  if (sprites) {
+    /* Pass 1: the sprites among themselves (smaller rank wins). */
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_l_sprite_fbo);
+    static const GLuint zero[4] = {0, 0, 0, 0};
+    glClearBufferuiv(GL_COLOR, 0, zero);
+    glClearDepth(1.0); glClear(GL_DEPTH_BUFFER_BIT);
+    glDepthFunc(GL_LESS);
+    for (unsigned i = 0; i < f->count; ++i) {
+      const SnesGpuLayer *L = &f->layers[i];
+      if (L->kind == kSnesGpuLayerSprite && LayerTexture(L))
+        LayerDraw(g_l_prog[kSnesGpuLayerSprite], L, scale, w, h, 0);
+    }
+  }
+  /* Pass 2: the scene by depth, the resolved sprites, the overlays.
+   * The scissor of the last clipped layer must not limit the clear (Dec 4:
+   * left of the clip line the old picture stayed, a frozen strip). */
+  glDisable(GL_SCISSOR_TEST);
+  glBindFramebuffer(GL_FRAMEBUFFER, g_l_scene_fbo);
+  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  glClearDepth(0.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glDepthFunc(GL_GREATER);
+  for (unsigned i = 0; i < f->count; ++i) {
+    const SnesGpuLayer *L = &f->layers[i];
+    if (L->kind == kSnesGpuLayerScene && LayerTexture(L))
+      LayerDraw(g_l_prog[kSnesGpuLayerScene], L, scale, w, h, 0);
+  }
+  if (sprites) {
+    SnesGpuLayer all = {0};
+    all.width = w; all.height = h;
+    glBindTexture(GL_TEXTURE_2D, g_l_sprite_tex);
+    LayerDraw(g_l_prog[kSnesGpuLayerScene], &all, 1, w, h, 1);
+  }
+  for (unsigned i = 0; i < f->count; ++i) {
+    const SnesGpuLayer *L = &f->layers[i];
+    if (L->kind == kSnesGpuLayerOverlay && LayerTexture(L))
+      LayerDraw(g_l_prog[kSnesGpuLayerOverlay], L, scale, w, h, 0);
+  }
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LESS); glClearDepth(1.0);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glBindVertexArray(g_VAO);
+  ++g_l_pictures;
+  return true;
+}
+
+static bool LayersEnvOff(void) {
+  if (!g_l_env_read) {
+    const char *v = getenv("SNESRECOMP_GPU_LAYERS");
+    g_l_env_off = v && *v && v[0] == '0';
+    g_l_env_read = true;
+  }
+  return g_l_env_off;
+}
+
+int snesrecomp_gpu_layers_scale(int native_w, int native_h) {
+  if (!g_window || !g_context || native_w <= 0 || native_h <= 0 || LayersEnvOff() ||
+      (g_l_tried && !g_l_ok)) {
+    g_l_native_w = g_l_native_h = 0;
+    return 0;
+  }
+  int dw, dh;
+  snesrecomp_sdl_get_drawable_size(g_window, &dw, &dh);
+  SnesDisplayViewport vp;
+  SnesDisplayAspect_ComputeViewport(native_w, native_h, dw, dh,
+      SnesDisplayAspect_Clamp(g_config.display_aspect), g_config.ignore_aspect_ratio, g_tv && !g_tv_fill, &vp);
+  if (g_compute_viewport) g_compute_viewport(native_w, native_h, dw, dh, &vp);
+  int sx = vp.width / native_w, sy = vp.height / native_h, s = sx < sy ? sx : sy;
+  if (s > kLayerMaxScale) s = kLayerMaxScale;
+  if (s < 2) { g_l_native_w = g_l_native_h = 0; return 0; }
+  /* Shaders and targets now, so a layer picture can no longer fail later
+   * (the port has not drawn its pixels for it). */
+  if (!LayersInit() || !LayersTargets(native_w * s, native_h * s)) {
+    g_l_native_w = g_l_native_h = 0;
+    return 0;
+  }
+  glBindTexture(GL_TEXTURE_2D, g_texture.gl_texture);
+  g_l_native_w = native_w; g_l_native_h = native_h;
+  return s;
+}
+void snesrecomp_gpu_layers_off(void) { g_l_native_w = g_l_native_h = 0; }
+void snesrecomp_gpu_layers_submit(const SnesGpuLayerFrame *frame) { g_l_frame = frame; }
+void snesrecomp_gpu_layers_stats(unsigned long long *pictures, unsigned long long *uploads,
+                                 unsigned long long *bytes) {
+  if (pictures) *pictures = g_l_pictures;
+  if (uploads) *uploads = g_l_uploads;
+  if (bytes) *bytes = g_l_bytes;
+  static bool once;
+  if (!once && g_l_pictures) {
+    once = true;
+    fprintf(stderr, "[gpu-layers] compose avg %.3f ms max %.2f ms, composes over 2 ms %llu, texture allocations %llu\n",
+            g_l_compose_ms / (double)g_l_pictures, g_l_compose_max_ms, g_l_slow, g_l_reallocs);
+  }
+}
+
 static void OpenGLRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pitch) {
   g_hd_frame = NULL; g_hd_overlay = NULL; g_hd_overlay_pitch = 0;
+  g_l_frame = NULL;
   size_t size = (size_t)width * (size_t)height;
 
   if (size > g_screen_buffer_size) {
@@ -508,20 +842,36 @@ static void OpenGLRenderer_EndDraw(void) {
 
   /* The framework's own aspect maths, rather than a per-game copy: it knows
    * all three pixel aspects the config offers, and centres on both axes. */
+  /* gabbycat4 GPU layers: while a port uses them, every picture of that
+   * native size (or an exact multiple) is placed from the native size, so
+   * layer pictures and ordinary pictures land on the same screen pixels. */
+  const SnesGpuLayerFrame *layers = g_l_frame;
+  g_l_frame = NULL;
+  int place_w = g_draw_width / g_horizontal_scale, place_h = g_draw_height;
+  if (g_l_native_w > 0 && g_draw_width % g_l_native_w == 0 &&
+      g_draw_height % g_l_native_h == 0 &&
+      g_draw_width / g_l_native_w == g_draw_height / g_l_native_h) {
+    place_w = g_l_native_w; place_h = g_l_native_h;
+  }
   SnesDisplayViewport viewport;
   SnesDisplayAspect_ComputeViewport(
-      g_draw_width / g_horizontal_scale, g_draw_height, drawable_width, drawable_height,
+      place_w, place_h, drawable_width, drawable_height,
       SnesDisplayAspect_Clamp(g_config.display_aspect),
-      g_config.ignore_aspect_ratio, false, &viewport);
+      g_config.ignore_aspect_ratio, g_tv && !g_tv_fill, &viewport);
   if (g_compute_viewport)
-    g_compute_viewport(g_draw_width / g_horizontal_scale, g_draw_height,
+    g_compute_viewport(place_w, place_h,
                        drawable_width, drawable_height, &viewport);
 
   GlTextureWithSize image = g_texture;
   SnesHdGpuImage hd_image;
   bool enhanced = false;
   bool custom_hd = false;
-  if (g_config.mode7.enabled && (g_hd_surface || g_hd_frame)) {
+  bool layered = false;
+  if (layers && LayersCompose(layers)) {
+    image = (GlTextureWithSize){g_l_scene_tex, g_l_fbo_w, g_l_fbo_h};
+    enhanced = layered = true;
+  }
+  if (!enhanced && g_config.mode7.enabled && (g_hd_surface || g_hd_frame)) {
     if (!g_hd_tried) { g_hd_gpu = SnesHdGpuCreate(); g_hd_tried = true; }
     if (g_hd_gpu && g_hd_surface)
       custom_hd = enhanced = g_hd_surface(g_hd_gpu, g_config.mode7.scale,
@@ -536,7 +886,7 @@ static void OpenGLRenderer_EndDraw(void) {
     }
     if (enhanced) image = (GlTextureWithSize){hd_image.texture, hd_image.width, hd_image.height};
   }
-  if (g_hd_observer) g_hd_observer(g_config.mode7.scale,
+  if (g_hd_observer && !layered) g_hd_observer(g_config.mode7.scale,
       enhanced ? (hd_image.visible_samples ? g_config.mode7.scale : hd_image.width / (unsigned)g_draw_width) : 0);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, enhanced ? image.gl_texture : g_texture.gl_texture);
@@ -559,7 +909,7 @@ static void OpenGLRenderer_EndDraw(void) {
     glUseProgram(g_program);
     glUniform1i(glGetUniformLocation(g_program,"exactNearest"),enhanced && !g_config.linear_filtering);
     glUniform4i(glGetUniformLocation(g_program,"nearestViewport"),viewport.x,viewport.y,viewport.width,viewport.height);
-    int filter = g_config.linear_filtering ? GL_LINEAR : GL_NEAREST;
+    int filter = g_config.linear_filtering && !g_tv ? GL_LINEAR : GL_NEAREST;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glBindVertexArray(g_VAO);

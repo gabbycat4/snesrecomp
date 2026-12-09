@@ -600,6 +600,9 @@ void ppu_runLine(Ppu* ppu, int line);
 /* Native image producers still need the live PPU's line/status work. Omit
  * color rasterization only when the caller owns that line's final pixels. */
 void ppu_runLineState(Ppu* ppu, int line);
+/* Called for every live scanline (0..224) with the register state that line is
+ * drawn with. Set by a title or host for measurement; NULL by default. */
+extern void (*g_ppu_line_observer)(Ppu *ppu, int line);
 /* Host output intent, not guest state. Scope across BOTH CPU/beam execution
  * and the frame-model raster callback. State-only still evaluates sprites,
  * HDMA and IRQ effects; it never publishes a discarded image. */

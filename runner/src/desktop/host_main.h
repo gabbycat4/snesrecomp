@@ -209,6 +209,24 @@ typedef struct SnesDesktopHostGame {
    * refresh rate, or 0 when the host only asks whether decoupling is wanted
    * (before a window exists). */
   double (*presentation_hz)(double display_refresh);
+  /* gabbycat4 smooth motion (second core). Optional.
+   * emulation_thread: nonzero = with decoupled presentation, run the guest's
+   * next field on a worker thread (input reaches the guest one field later).
+   * draw_inbetween: draw one picture of the current field while the guest
+   * may be running; must read no guest state (frozen data and `field`, the
+   * last captured PPU field, only). Return 0 to show the last composed
+   * picture again. alpha is the host's interpolation weight. */
+  int (*emulation_thread)(void);
+  int (*draw_inbetween)(uint8_t *dst, size_t pitch, const uint8_t *field,
+                        int frame_w, int frame_h, double alpha);
+  /* Optional: place the calling thread (0 = main, before the worker starts;
+   * 1 = the guest worker, at its top) on suitable CPUs. */
+  void (*pin_thread)(int role);
+  /* gabbycat4: optional. Called right after after_config; a positive result
+   * replaces simulation_hz (the guest's field rate). Lets a port pick its
+   * field rate from its own settings, e.g. 59.94 so that 4 pictures per field
+   * fit a 240 Hz panel. 0 = keep simulation_hz. */
+  double (*simulation_hz_after_config)(void);
   /* Window size at scale 1 for a frame of this width (default: 4:3 on 224). */
   int (*window_base_width)(int frame_w);
   int (*window_base_height)(void);
@@ -371,6 +389,15 @@ typedef struct SnesDesktopHostGame {
 int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **argv);
 /* For title setting save hooks; respects an explicitly selected config file. */
 const char *snesrecomp_desktop_config_path(void);
+
+/* gabbycat4: 60 Hz TV mode (plasma, CRT). Call from after_config, before the
+ * window opens. On: VSync on whatever config.ini says (session only, not
+ * saved), the display is the clock at 60 pictures a second (the "VSync
+ * lock": the next field starts when the present returns; guarded, see
+ * host_main.c), whole-number scaling and no linear filter (every SNES pixel
+ * the same width). SNESRECOMP_VSYNC_LOCK=0 keeps the wall clock. */
+void snesrecomp_tv_mode_set(int on);
+int snesrecomp_tv_mode(void);
 
 /* The last simulated frame's width, as decided by prepare_frame (256 by
  * default). For per-title code that composes against the current frame. */

@@ -372,10 +372,70 @@ static uint64_t rtl_apu_read_last(void) {
   return c < 0 ? 0 : (uint64_t)c;
 }
 
+/* gabbycat4: faster CPU (see common_rtl.h). */
+static unsigned s_cpu_speed = 100;
+static uint64_t s_cpu_speed_mark;
+static uint64_t s_cpu_given_field, s_cpu_given_total, s_cpu_given_fields, s_cpu_fields;
+
+/* What the rest of the machine sees of a raw CPU clock: CPU clocks since the
+ * mark count 100/p. Pure (no state change), so it is safe mid-instruction. */
+uint64_t rtl_cpu_speed_view(uint64_t raw) {
+  if (s_cpu_speed <= 100 || !s_guest_main_thread || raw <= s_cpu_speed_mark) return raw;
+  return s_cpu_speed_mark + (raw - s_cpu_speed_mark) * 100u / s_cpu_speed;
+}
+
+/* Raw CPU clocks that the rest of the machine sees as `real` clocks (DMA). */
+uint64_t rtl_cpu_speed_raw_clocks(uint64_t real) {
+  if (s_cpu_speed <= 100 || !s_guest_main_thread) return real;
+  return (real * s_cpu_speed + 99u) / 100u;
+}
+
+/* Make the CPU clock what everyone has been seeing. Only between
+ * instructions (the frame driver, a vblank fast-forward). */
+void rtl_cpu_speed_settle(void) {
+  if (s_cpu_speed <= 100 || !s_guest_main_thread) return;
+  uint64_t raw = g_cpu.master_cycles, m = rtl_cpu_speed_view(raw);
+  if (m < raw) {
+    g_cpu.master_cycles = m;
+    if (g_cpu.coprocessor_master_cycles > m) g_cpu.coprocessor_master_cycles = m;
+    if (g_apu_last_sync_master > m) g_apu_last_sync_master = m;
+    s_cpu_given_field += raw - m;
+  }
+  s_cpu_speed_mark = m;
+}
+
+void rtl_cpu_speed_mark(void) {
+  if (s_cpu_speed <= 100 || !s_guest_main_thread) return;
+  s_cpu_speed_mark = g_cpu.master_cycles;
+}
+
+void rtl_cpu_speed_frame_begin(void) {
+  if (s_cpu_given_field) { s_cpu_given_total += s_cpu_given_field; ++s_cpu_given_fields; }
+  s_cpu_given_field = 0;
+  ++s_cpu_fields;
+  s_cpu_speed_mark = g_cpu.master_cycles;
+}
+
+static uint64_t rtl_cpu_speed_sync_filter(uint64_t master_clock) {
+  return rtl_cpu_speed_view(master_clock);
+}
+
+void rtl_cpu_speed_set(unsigned percent) {
+  s_cpu_speed = percent < 100 ? 100 : percent > 400 ? 400 : percent;
+  snes_set_master_clock_sync_filter(s_cpu_speed > 100 ? rtl_cpu_speed_sync_filter : NULL);
+}
+unsigned rtl_cpu_speed(void) { return s_cpu_speed; }
+void rtl_cpu_speed_stats(uint64_t *fields, uint64_t *fields_helped, uint64_t *clocks_returned) {
+  if (fields) *fields = s_cpu_fields;
+  if (fields_helped) *fields_helped = s_cpu_given_fields;
+  if (clocks_returned) *clocks_returned = s_cpu_given_total;
+}
+
 static uint64_t rtl_apu_guest_cycle(void) {
+  const uint64_t now = rtl_cpu_speed_view(g_cpu.master_cycles);   /* gabbycat4 */
   if (g_extended_frame_timing)
-    return rtl_apu_clock_now(&g_apu_frame_clock, g_cpu.master_cycles);
-  uint64_t within = g_cpu.master_cycles - g_apu_frame_start_master;
+    return rtl_apu_clock_now(&g_apu_frame_clock, now);
+  uint64_t within = now - g_apu_frame_start_master;
   if (within >= RTL_MASTER_CYCLES_PER_FRAME)
     within = RTL_MASTER_CYCLES_PER_FRAME - 1;
   return (uint64_t)snes_frame_counter * RTL_APU_CYCLES_PER_FRAME +
@@ -2734,6 +2794,10 @@ static int s_render_fade_pos;      /* fade-in progress, carried across calls   *
 static double s_render_occ_ema = -1.0; /* burst-filtered occupancy, -1 = unset */
 static bool s_render_priming = true;
 static int s_render_fade_out;
+/* gabbycat4: audio gaps heard by the player (the ring ran dry while playing:
+ * every one is a skip). Reported at exit by the port. */
+static unsigned long long s_render_underflows;
+unsigned long long RtlAudioUnderflows(void) { return s_render_underflows; }
 
 /* Delivery state belongs to the host clock, not to a guest snapshot. Reset
  * under the APU lock when the guest queue is replaced, and rebuild the same
@@ -2885,6 +2949,7 @@ static void rtl_render_native(Dsp *dsp, int16 *out, int frames) {
     s_render_priming = true;
     s_render_phase = 0;
     s_render_fade_out = RTL_AUDIO_FADE_FRAMES;
+    ++s_render_underflows;
     audio_trace_on_output_underflow(available, (uint32_t)(frames - usable));
     rtl_render_wait(out + usable*2, frames - usable);
   }

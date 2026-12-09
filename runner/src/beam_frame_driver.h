@@ -90,4 +90,12 @@ struct RtlGameInfo;
 const struct RtlGameInfo *snes_beam_frame_driver_game_info(
     const char *title, const char *save_name_prefix);
 
+/* gabbycat4: CPU speed in percent (100 = original timing, up to 400). The
+ * CPU's own work costs 100/percent of its clocks; field, beam and APU time
+ * are unchanged. Host configuration, not saved in savestates. */
+void snes_beam_frame_driver_set_cpu_speed(unsigned percent);
+unsigned snes_beam_frame_driver_cpu_speed(void);
+void snes_beam_frame_driver_cpu_speed_stats(uint64_t *fields, uint64_t *fields_helped,
+                                            uint64_t *clocks_returned);
+
 #endif /* SNESRECOMP_BEAM_FRAME_DRIVER_H */

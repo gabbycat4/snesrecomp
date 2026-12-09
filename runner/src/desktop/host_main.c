@@ -526,8 +526,17 @@ static bool PresentationDecoupled(void) { return WantedPresentationHz(0) > 0; }
  * immediate below, so a dropped frame tears instead of halving the rate).
  * A decoupled presentation or an explicitly disabled frame delay paces
  * elsewhere and must not also wait on the driver. */
+static bool g_tv_mode;   /* gabbycat4: snesrecomp_tv_mode_set */
+void snesrecomp_opengl_set_tv(int on);
+void snesrecomp_tv_mode_set(int on) {
+  g_tv_mode = on != 0;
+  snesrecomp_opengl_set_tv(g_tv_mode);
+  fprintf(stderr, "[tv] 60 Hz TV mode %s\n", g_tv_mode ? "ON (VSync on, display is the clock, whole-number scaling)" : "off");
+}
+int snesrecomp_tv_mode(void) { return g_tv_mode; }
 static int VSyncInterval(void) {
   if (PresentationDecoupled() || g_config.disable_frame_delay) return 0;
+  if (g_tv_mode) return 1;
   switch (g_config.vsync) {
     case kSnesVSync_Off:      return 0;
     case kSnesVSync_Adaptive: return -1;
@@ -1758,6 +1767,10 @@ static void PrepareHdOsd(const SnesHdFrame *hd,int width,int height) {
   }
 }
 
+/* gabbycat4 smooth motion (second core): compose the frame (and refresh
+ * g_frozen_frame) without presenting it. */
+static bool g_compose_only;
+static uint8_t g_compose_only_buffer[kSnesDesktopMaxFrameWidth * 4 * 480];
 static void DrawPpuFrameWithPerf(void) {
   HostProfileToken profile_start = ProfileStart();
   if (g_game->present_frame) {
@@ -1813,12 +1826,21 @@ static void DrawPpuFrameWithPerf(void) {
   uint8 *present_buffer = 0;
   int present_pitch = 0;
 
-  g_renderer_funcs.BeginDraw(present_width * render_scale,
-                             g_snes_height * render_scale,
-                             &present_buffer, &present_pitch);
+  if (g_compose_only) {   /* gabbycat4 second core: compose, don't present */
+    if (present_width > 0 && g_snes_height > 0 &&
+        present_width * render_scale <= kSnesDesktopMaxFrameWidth &&
+        g_snes_height * render_scale <= 480) {
+      present_buffer = g_compose_only_buffer;
+      present_pitch = present_width * render_scale * 4;
+    }
+  } else {
+    g_renderer_funcs.BeginDraw(present_width * render_scale,
+                               g_snes_height * render_scale,
+                               &present_buffer, &present_pitch);
+  }
   ProfileEnd(kProfileAcquire, profile_start);
   if (!present_buffer) {
-    g_renderer_funcs.EndDraw();
+    if (!g_compose_only) g_renderer_funcs.EndDraw();
     return;
   }
 
@@ -2021,6 +2043,7 @@ static void DrawPpuFrameWithPerf(void) {
 #endif
 
   ProfileEnd(kProfileCompose, profile_start);
+  if (g_compose_only) return;   /* composed and frozen; shown by PresentInbetween */
   profile_start = ProfileStart();
   g_renderer_funcs.EndDraw();
   ProfileEnd(kProfilePresent, profile_start);
@@ -3980,6 +4003,298 @@ static void LauncherSeed(RecompLauncherCSettings *ls, RecompLauncherCGameInfo *g
   }
 #endif
 #if defined(RECOMP_LAUNCHER_HAS_ASSIST_KEY_MASK)
+/* ── gabbycat4 smooth motion: second core ─────────────────────────────────
+ * With decoupled presentation the guest's next field can run on a worker
+ * thread while this thread shows the current field's in-between pictures.
+ * The worker runs ONLY RtlRunFrame. Everything else (input, hooks, the PPU
+ * raster capture, the composed base picture, overlays, menus, save states)
+ * stays here and happens while the worker is idle:
+ *   field N:  join job N -> after_run_frame, capture, compose base picture
+ *             (not shown) -> start job N+1 with this field's input -> show
+ *             N's pictures through game->draw_inbetween (frozen data only).
+ * Cost: input reaches the guest one field later. Any event joins first. */
+#if SNESRECOMP_SDL3
+#define EMU_SEM SDL_Semaphore
+#define EMU_SEM_WAIT(s) SDL_WaitSemaphore(s)
+#define EMU_SEM_POST(s) SDL_SignalSemaphore(s)
+#define EMU_SEM_TRY(s) SDL_TryWaitSemaphore(s)
+#define EMU_EVENT_FIRST SDL_EVENT_FIRST
+#define EMU_EVENT_LAST SDL_EVENT_LAST
+#else
+#define EMU_SEM SDL_sem
+#define EMU_SEM_WAIT(s) SDL_SemWait(s)
+#define EMU_SEM_POST(s) SDL_SemPost(s)
+#define EMU_SEM_TRY(s) (SDL_SemTryWait(s) == 0)
+#define EMU_EVENT_FIRST SDL_FIRSTEVENT
+#define EMU_EVENT_LAST SDL_LASTEVENT
+#endif
+static struct {
+  SDL_Thread *thread;
+  EMU_SEM *go, *done;
+  int state;              /* 0 idle, 1 running, 2 finished but not yet used */
+  volatile int quit;
+  uint32 word;
+  bool audio;             /* the worker produces guest audio this job */
+  double seconds;         /* the last job's guest time (worker-written) */
+  unsigned long long jobs, waits;
+  double total, max, waited;
+  /* why the guest had to be idle early: queued event types (diagnostics) */
+  unsigned event_type[8];
+  unsigned long long event_joins[8], event_joins_other;
+  double event_waited;
+  unsigned long long deferrals;   /* loop passes that left events queued */
+} g_emu;
+
+static int SDLCALL EmuWorkerMain(void *unused) {
+  (void)unused;
+  if (g_game->pin_thread) g_game->pin_thread(1);   /* a core of its own */
+  for (;;) {
+    EMU_SEM_WAIT(g_emu.go);
+    if (g_emu.quit) break;
+    double t = MonotonicSeconds();
+    g_audio_producer_active = g_emu.audio;   /* thread-local: this thread */
+    RtlRunFrame(g_emu.word);
+    g_audio_producer_active = false;
+    g_emu.seconds = MonotonicSeconds() - t;
+    EMU_SEM_POST(g_emu.done);
+  }
+  return 0;
+}
+
+static bool EmuStart(uint32 word, bool audio) {
+  if (!g_emu.thread) {
+    if (!g_emu.go) g_emu.go = SDL_CreateSemaphore(0);
+    if (!g_emu.done) g_emu.done = SDL_CreateSemaphore(0);
+    if (!g_emu.go || !g_emu.done) return false;
+    if (g_game->pin_thread) g_game->pin_thread(0);   /* main: the guest's L3 group */
+    g_emu.thread = SDL_CreateThread(EmuWorkerMain, "guest", NULL);
+    if (!g_emu.thread) return false;
+    host_report_breadcrumb("second core: guest worker thread started");
+  }
+  g_emu.word = word;
+  g_emu.audio = audio;
+  g_emu.state = 1;
+  EMU_SEM_POST(g_emu.go);
+  return true;
+}
+
+static void EmuJoined(void) {
+  g_emu.state = 2;
+  ++g_emu.jobs;
+  g_emu.total += g_emu.seconds;
+  if (g_emu.seconds > g_emu.max) g_emu.max = g_emu.seconds;
+}
+
+static void EmuJoin(void) {
+  if (g_emu.state != 1) return;
+  if (!EMU_SEM_TRY(g_emu.done)) {
+    double t = MonotonicSeconds();
+    EMU_SEM_WAIT(g_emu.done);
+    g_emu.waited += MonotonicSeconds() - t;
+    ++g_emu.waits;
+  }
+  EmuJoined();
+}
+
+/* Join only if the guest has already finished; never waits. */
+static bool EmuTryJoin(void) {
+  if (g_emu.state != 1) return true;
+  if (!EMU_SEM_TRY(g_emu.done)) return false;
+  EmuJoined();
+  return true;
+}
+
+static bool EmuTake(void) {
+  EmuJoin();
+  if (g_emu.state != 2) return false;
+  g_emu.state = 0;
+  return true;
+}
+
+static void EmuDiscard(void) { EmuJoin(); g_emu.state = 0; }
+
+static void EmuStop(void) {
+  EmuDiscard();
+  if (g_emu.thread) {
+    g_emu.quit = 1;
+    EMU_SEM_POST(g_emu.go);
+    SDL_WaitThread(g_emu.thread, NULL);
+    g_emu.thread = NULL;
+  }
+  if (g_emu.jobs) {
+    fprintf(stderr, "[second-core] jobs=%llu guest_mean_ms=%.3f guest_max_ms=%.3f "
+            "joins_that_waited=%llu waited_ms=%.1f (of which for events %.1f)\n", g_emu.jobs,
+            1000.0 * g_emu.total / (double)g_emu.jobs, 1000.0 * g_emu.max,
+            g_emu.waits, 1000.0 * g_emu.waited, 1000.0 * g_emu.event_waited);
+    fprintf(stderr, "[second-core] event passes deferred until the guest was idle: %llu\n",
+            g_emu.deferrals);
+    for (int i = 0; i < 8 && g_emu.event_joins[i]; ++i)
+      fprintf(stderr, "[second-core] early joins for event type 0x%x: %llu\n",
+              g_emu.event_type[i], g_emu.event_joins[i]);
+    if (g_emu.event_joins_other)
+      fprintf(stderr, "[second-core] early joins for other event types: %llu\n", g_emu.event_joins_other);
+  }
+}
+
+/* Queued events that may touch the guest (keys, buttons, window, quit...).
+ * Pure motion/sensor events only update host input state: a pad's stick
+ * noise must not force the guest idle every picture. */
+static void EmuNoteEventJoin(unsigned type) {
+  for (int i = 0; i < 8; ++i) {
+    if (g_emu.event_type[i] == type || !g_emu.event_joins[i]) {
+      g_emu.event_type[i] = type; ++g_emu.event_joins[i]; return;
+    }
+  }
+  ++g_emu.event_joins_other;
+}
+
+/* A trigger crossing its press threshold becomes an L2/R2 button press
+ * (HandleGamepadAxisInput -> HandleGamepadInput: title hooks, commands).
+ * Stick motion and trigger wobble only update host input state. */
+static bool EmuTriggerChanges(const SDL_Event *e) {
+  GamepadInfo *gi;
+  int axis, value;
+  if (e->type == SDL_CONTROLLERAXISMOTION) {
+    gi = GetGamepadInfo(SNESRECOMP_SDL_EVENT_AXIS_DEVICE(*e));
+    axis = SNESRECOMP_SDL_EVENT_AXIS(*e);
+    value = SNESRECOMP_SDL_EVENT_AXIS_VALUE(*e);
+  } else {
+    gi = GetGamepadInfo(e->jaxis.which);
+    if (!gi || !gi->raw_joystick) return false;
+    axis = e->jaxis.axis;
+    value = e->jaxis.value;
+  }
+  if (!gi) return false;
+  if (axis != SDL_CONTROLLER_AXIS_TRIGGERLEFT && axis != SDL_CONTROLLER_AXIS_TRIGGERRIGHT) return false;
+  if (value >= 12000 && value < 16000) return false;   /* hysteresis band: ignored */
+  int button = axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? kGamepadBtn_L2 : kGamepadBtn_R2;
+  return !!(gi->modifiers & (1u << button)) != (value >= 12000);
+}
+
+static bool EmuEventsNeedIdleGuest(void) {
+  SDL_Event ev[32];
+  SDL_PumpEvents();
+  int n = SDL_PeepEvents(ev, 32, SDL_PEEKEVENT, EMU_EVENT_FIRST, EMU_EVENT_LAST);
+  if (n >= 32) { EmuNoteEventJoin(0xFFFFu); return true; }
+  for (int i = 0; i < n; ++i) {
+    switch (ev[i].type) {
+#if SNESRECOMP_SDL3
+      case SDL_EVENT_JOYSTICK_AXIS_MOTION: case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        if (EmuTriggerChanges(&ev[i])) { EmuNoteEventJoin((unsigned)ev[i].type); return true; }
+        break;
+      case SDL_EVENT_MOUSE_MOTION:
+      case SDL_EVENT_JOYSTICK_BALL_MOTION: case SDL_EVENT_JOYSTICK_HAT_MOTION:
+      case SDL_EVENT_JOYSTICK_BATTERY_UPDATED: case SDL_EVENT_JOYSTICK_UPDATE_COMPLETE:
+      case SDL_EVENT_GAMEPAD_UPDATE_COMPLETE:
+      case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION: case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+      case SDL_EVENT_SENSOR_UPDATE: case SDL_EVENT_FINGER_MOTION:
+      case SDL_EVENT_PEN_MOTION: case SDL_EVENT_PEN_AXIS: case SDL_EVENT_CLIPBOARD_UPDATE:
+#else
+      case SDL_JOYAXISMOTION: case SDL_CONTROLLERAXISMOTION:
+        if (EmuTriggerChanges(&ev[i])) { EmuNoteEventJoin((unsigned)ev[i].type); return true; }
+        break;
+      case SDL_MOUSEMOTION: case SDL_JOYBALLMOTION:
+      case SDL_JOYHATMOTION:
+      case SDL_CONTROLLERTOUCHPADMOTION: case SDL_CONTROLLERSENSORUPDATE:
+      case SDL_SENSORUPDATE: case SDL_FINGERMOTION:
+#endif
+        break;   /* host input state only: never touches the guest */
+      default:
+        EmuNoteEventJoin((unsigned)ev[i].type);
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool EmuWanted(bool paced_custom) {
+  /* gabbycat4: TV mode (one picture per field) uses the second core too: the
+   * guest runs the next field while the main thread shows this one. */
+  return (paced_custom || (g_tv_mode && !g_config.disable_frame_delay)) &&
+         g_game->emulation_thread && g_game->emulation_thread() &&
+         !g_turbo && !snes_runahead_active();
+}
+
+/* One picture while the guest may be running on the worker: the title draws
+ * an in-between picture from frozen data, or the last composed picture is
+ * shown again. Reads nothing the worker writes. */
+static void PresentInbetween(void) {
+  ProfileStamp profile_start = ProfileStart();
+  const int w = g_frozen_w, h = g_frozen_h;
+  if (w <= 0 || h <= 0) return;
+  uint8 *buffer = 0;
+  int pitch = 0;
+  g_renderer_funcs.BeginDraw(w, h, &buffer, &pitch);
+  ProfileEnd(kProfileAcquire, profile_start);
+  if (!buffer) { g_renderer_funcs.EndDraw(); return; }
+  profile_start = ProfileStart();
+  static uint8 inbetween[kSnesDesktopMaxFrameWidth * 480 * 4];
+  bool drawn = false;
+  /* The picture is the frame size, or double it (half-pixel pictures). */
+  const int doubled = w == 2 * g_snes_width && h == 2 * g_snes_height;
+  if (g_game->draw_inbetween && (doubled || (w == g_snes_width && h == g_snes_height)) &&
+      w <= kSnesDesktopMaxFrameWidth && h <= 480 &&
+      g_game->draw_inbetween(inbetween, (size_t)w * 4, g_my_pixels, w, h, g_present_alpha)) {
+    ComposeOsd(inbetween, w * 4, w, h, doubled ? 1 : 2);
+    for (int y = 0; y < h; ++y)
+      memcpy(buffer + (size_t)y * pitch, inbetween + (size_t)y * w * 4, (size_t)w * 4);
+    drawn = true;
+  }
+  if (!drawn)
+    for (int y = 0; y < h; ++y)
+      memcpy(buffer + (size_t)y * pitch, g_frozen_frame + (size_t)y * w * 4, (size_t)w * 4);
+  ProfileEnd(kProfileCompose, profile_start);
+  profile_start = ProfileStart();
+  g_renderer_funcs.EndDraw();
+  ProfileEnd(kProfilePresent, profile_start);
+  RecordFrameTiming(g_present_frame);
+}
+
+/* gabbycat4 VSync lock (TV mode; MM2 lesson, Dec 3): one picture per field,
+ * VSync on, a 60 / 59.94 Hz display. The present just returned after the
+ * refresh, so the display is the clock: the next field starts now. Waiting
+ * for the wall clock (60.0988) as well made the two clocks beat: frames of
+ * 8-37 ms on the plasma, a picture shown twice every few seconds (Lagoon
+ * Dec 3: 59.7 pictures/s). Never faster than 90% of a field, in case a driver
+ * ignores VSync. It must never slow the game: when the presents themselves
+ * take longer than a refresh (a desktop compositor syncing again: 16/30 ms
+ * alternating) the lock turns itself off for the session and the wall clock
+ * paces again. The 0.16% between 60.0988 and 60.00 is absorbed by the audio
+ * servo. Called after the field's picture, with or without the second core. */
+static void TvVSyncLock(SnesHostClock *clock, bool paced_realtime, bool paced_custom) {
+  static int lock_allowed = -1;
+  static double lock_prev, lock_sum;
+  static int lock_n, lock_reported;
+  if (lock_allowed < 0) {
+    const char *e = HostGetenv("VSYNC_LOCK");
+    lock_allowed = !(e && e[0] == '0');
+  }
+  const double refresh = DisplayRefresh();
+  const bool lock = g_tv_mode && lock_allowed && paced_realtime && !paced_custom &&
+      VSyncInterval() == 1 && refresh > 58.5 && refresh < 61.5 && !snes_savestate_menu_is_open();
+  if (!lock) { lock_prev = 0; return; }
+  const double period = 1.0 / g_simulation_hz;
+  double t = MonotonicSeconds();
+  if (!lock_reported) {
+    fprintf(stderr, "[tv] VSync lock ON: fields follow the display (%.3f Hz)\n", refresh);
+    lock_reported = 1;
+  }
+  if (lock_prev > 0 && t > lock_prev && t - lock_prev < 1.0) { lock_sum += t - lock_prev; ++lock_n; }
+  if (lock_n == 120) {                       /* 2 s: slower than the game? */
+    if (lock_sum > lock_n * period * 1.05) {
+      fprintf(stderr, "[tv] VSync lock OFF: the display took %.1f ms a picture (%.1f expected) - "
+              "a desktop compositor syncing too? (XFCE: Window Manager Tweaks, Compositor)\n",
+              lock_sum / lock_n * 1000.0, period * 1000.0);
+      lock_allowed = 0;
+    }
+    lock_sum = 0; lock_n = 0;
+  }
+  double floor_t = lock_prev + period * 0.9;
+  if (lock_prev > 0 && t < floor_t && floor_t - t < period) { WaitUntil(floor_t); t = MonotonicSeconds(); }
+  lock_prev = t;
+  clock->next_simulation = t;
+}
+
   if (game->input_action_labels && game->input_action_count > 0 && game->input_action_count <= SNES_INPUT_ACTION_COUNT) {
     static const char *labels[RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS];
     static int keys[RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS], pads[RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS];
@@ -4516,6 +4831,10 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv) 
     if(!RtlSetSaveContextRoot(replay_root))Die("Invalid replay save folder");
   }
   if (game->after_config) game->after_config();
+  if (game->simulation_hz_after_config) {   /* gabbycat4: field rate from the port's settings */
+    double hz = game->simulation_hz_after_config();
+    if (hz > 0) g_simulation_hz = hz;
+  }
   ApplyVolume();
   /* SNESRECOMP_KEYMAP_DUMP=1: what the system hotkeys resolved to, for a
    * headless check that a binding really is bound (a config.ini beside the
@@ -5349,10 +5668,21 @@ error_reading:;
      * whole crash-capture pipeline (minidump + report + crash copy). */
     host_report_crash_test_tick();
 
+    /* gabbycat4 second core: events may load states, reset or open menus;
+     * handle them only while the guest is idle. Never WAIT for the guest
+     * here: a button reaches the game at the next field start either way, so
+     * waiting only made the picture late (a hitch per press). If the guest
+     * is still running, the events stay queued and are handled on a later
+     * pass, at the latest right after the field's own join below. */
+    bool events_deferred = false;
+    if (g_emu.state == 1 && EmuEventsNeedIdleGuest() && !EmuTryJoin()) {
+      events_deferred = true;
+      ++g_emu.deferrals;
+    }
     HostProfileToken event_profile_start = ProfileStart();
     if (game->poll_pause && game->poll_pause(g_paused != 0))
       HandleCommand(kKeys_Pause, true);
-    while (SDL_PollEvent(&event)) {
+    while (!events_deferred && SDL_PollEvent(&event)) {
       if (SnesSecondaryViewsEvent(&event)) continue;
       if (HandleDeviceEvent(&event))
         continue;
@@ -5622,22 +5952,53 @@ error_reading:;
       snes_host_clock_reset(&video_clock, video_now, g_simulation_hz, presentation_hz);
       g_reset_clock = false;
     }
-    if (paced_realtime && !snes_host_clock_simulation_due(&video_clock, MonotonicSeconds())) {
+    /* gabbycat4 smooth motion: with decoupled presentation the next field may
+     * run up to 90% of one picture period EARLY, in the idle gap right after
+     * the last picture before its deadline. Its emulation then finishes before
+     * the first picture that needs it, instead of making that picture late.
+     * The field's deadline (and the guest's timing) are unchanged. */
+    double sim_lead = paced_custom && presentation_hz > g_simulation_hz * 1.5
+        ? 0.9 / presentation_hz : 0;
+    if (paced_realtime && MonotonicSeconds() < video_clock.next_simulation - sim_lead) {
       if (snes_host_clock_presentation_due(&video_clock, MonotonicSeconds())) {
         if (paced_custom) {
           double presented_at = MonotonicSeconds();
           g_present_alpha = presentation_hz != g_simulation_hz
               ? snes_host_clock_alpha(&video_clock, presented_at) : 1;
-          DrawPpuFrameWithPerf();
+          if (g_emu.state) PresentInbetween(); else DrawPpuFrameWithPerf();
           ++presentations;
           /* Count deadlines at dispatch, not after the render/upload cost:
            * crossing the next deadline while drawing does not consume it. */
           snes_host_clock_presentation_done(&video_clock, presented_at);
         }
       }
-      WaitUntil(paced_custom ? snes_host_clock_next_deadline(&video_clock)
-                             : video_clock.next_simulation);
+      double sim_start = video_clock.next_simulation - sim_lead;
+      WaitUntil(!paced_custom ? video_clock.next_simulation
+                : video_clock.next_presentation < sim_start ? video_clock.next_presentation
+                                                            : sim_start);
       continue;
+    }
+
+    EmuJoin();   /* gabbycat4 second core: from here on the guest is idle */
+    /* Events left queued while the guest ran: handle them now (one more pass
+     * of the loop) so this field's input word includes them. */
+    if (events_deferred) continue;
+
+    /* gabbycat4 smooth motion: a picture that is due together with the next
+     * field is shown BEFORE the field runs (alpha 1 = the end of the interval
+     * that just finished), so the field's emulation time never delays it.
+     * "Due" includes up to half a picture early: at an exact multiple of the
+     * field rate both deadlines coincide and rounding can put the picture's a
+     * hair after the field's. Without this, every field's first picture came
+     * 4-7 ms late and the next one early. */
+    if (paced_custom && !g_snes->disableRender && presentation_hz != g_simulation_hz &&
+        !snes_savestate_menu_is_open() && g_emu.state == 0 &&
+        video_clock.next_presentation <= MonotonicSeconds() + 0.5 / presentation_hz) {
+      double presented_at = MonotonicSeconds();
+      g_present_alpha = 1;
+      DrawPpuFrameWithPerf();
+      ++presentations;
+      snes_host_clock_presentation_done(&video_clock, presented_at);
     }
 
     HostProfileToken input_profile_start=ProfileStart();
@@ -5800,9 +6161,16 @@ error_reading:;
      * than a branch. Never during turbo: speculating about frames that are
      * being skipped costs work for a picture nobody is reading. */
     bool runahead_captured = false;
+    uint32 emu_word = 0;
+    bool emu_threaded = false;
     {
       const uint32 word = lua_bridge_frame_start(inputs | GetActiveControllers() | debug_server_get_controller_active_mask());
-      if (g_turbo || !snes_runahead_run_frame(word))
+      emu_threaded = EmuWanted(paced_custom);
+      if (!emu_threaded) EmuDiscard();
+      emu_word = word;
+      if (emu_threaded && EmuTake()) {
+        /* The worker already ran this field (with the previous field's input). */
+      } else if (g_turbo || !snes_runahead_run_frame(word))
         RtlRunFrame(word);
       else
         runahead_captured = true;   /* it rasterised the speculated frame */
@@ -5873,10 +6241,47 @@ error_reading:;
       snes_host_clock_simulation_done_from_start(&video_clock, guest_start,
                                       MonotonicSeconds(), keep_debt,
                                       RtlLastFramePeriods());
+      /* gabbycat4 smooth motion: keep the picture grid locked to the field
+       * deadlines (one picture exactly at each field's deadline). The two
+       * clocks run at an exact multiple, but a slow field re-anchors the field
+       * deadline and left the pictures at a random offset: then one picture
+       * per field came early and the next late. Moves the grid by at most half
+       * a picture period. */
+      if (paced_custom && presentation_hz > g_simulation_hz * 1.5) {
+        double period = 1.0 / presentation_hz;
+        double ahead = (video_clock.next_simulation - video_clock.next_presentation) / period;
+        if (ahead > -64 && ahead < 64) {
+          long long whole = (long long)(ahead + (ahead >= 0 ? 0.5 : -0.5));
+          video_clock.next_presentation = video_clock.next_simulation - (double)whole * period;
+        }
+      }
     }
     else
       snes_host_clock_reset(&video_clock, MonotonicSeconds(), g_simulation_hz, presentation_hz);
-    if (!g_snes->disableRender &&
+    if (emu_threaded && !g_snes->disableRender) {
+      /* gabbycat4 second core: compose this field's verified base picture
+       * while the guest is idle (not shown), start the next field on the
+       * worker, then show pictures through PresentInbetween only. */
+      g_present_alpha = -1;
+      g_compose_only = true;
+      DrawPpuFrameWithPerf();
+      g_compose_only = false;
+      if (running && !(run_frames && frameCtr >= run_frames)) {
+        PushExtraSeats();
+        if (game->before_run_frame) game->before_run_frame();
+        if (!EmuStart(emu_word, paced_realtime && g_audio_device != 0))
+          host_report_breadcrumb("second core: worker unavailable, running inline");
+      }
+      if (snes_host_clock_presentation_due(&video_clock, MonotonicSeconds()) ||
+          (g_tv_mode && !paced_custom)) {   /* TV: this field's one picture, always */
+        double presented_at = MonotonicSeconds();
+        g_present_alpha = g_tv_mode && !paced_custom ? 1 : snes_host_clock_alpha(&video_clock, presented_at);
+        PresentInbetween();
+        ++presentations;
+        snes_host_clock_presentation_done(&video_clock, presented_at);
+        if (g_tv_mode && !paced_custom) TvVSyncLock(&video_clock, paced_realtime, paced_custom);
+      }
+    } else if (!g_snes->disableRender &&
         (!paced_custom || snes_host_clock_presentation_due(&video_clock, MonotonicSeconds()) ||
          (run_frames && frameCtr >= run_frames))) {
       double presented_at = MonotonicSeconds();
@@ -5885,6 +6290,7 @@ error_reading:;
       DrawPpuFrameWithPerf();
       ++presentations;
       snes_host_clock_presentation_done(&video_clock, presented_at);
+      TvVSyncLock(&video_clock, paced_realtime, paced_custom);
     }
     if (review_refresh) { review_refresh = 0; g_paused = true; }
     if (run_frames && frameCtr >= run_frames) {
@@ -5892,6 +6298,7 @@ error_reading:;
       exit_reason = "RUN_FRAMES reached";
     }
   }
+  EmuStop();   /* gabbycat4 second core */
 
   HostObserve(SNES_HOST_END,0,MonotonicSeconds(),0,-1,-1,NULL);
   g_observation_clock=NULL;g_observation_presentations=NULL;

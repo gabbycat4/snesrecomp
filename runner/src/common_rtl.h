@@ -3,6 +3,8 @@
 // See THIRD_PARTY_ATTRIBUTION.md; this project's own work here is PolyForm
 // Noncommercial, the retained upstream material stays MIT.
 #pragma once
+/* gabbycat4: times the audio ring ran dry while playing (heard as skips). */
+unsigned long long RtlAudioUnderflows(void);
 #include <stdint.h>
 #include <stddef.h>
 #include "types.h"
@@ -59,6 +61,21 @@ bool rtl_apu_frame_timeline_active(void);
  * Audio stays on one carried guest clock across multi-frame work. Existing
  * hosts retain their timing until they adopt this contract. */
 void RtlEnableExtendedFrameTiming(void);
+/* gabbycat4: faster CPU (removes a game's own slowdown). At p percent the
+ * CPU's own work costs 100/p of its master clocks. The scaling is applied
+ * lazily, just before anything else looks at the clock (beam sync, APU sync)
+ * and after each CPU run, so nothing ever sees unscaled CPU time. Parked
+ * time, DMA and vblank fast-forwards stay real time: field length, raster
+ * lines and the APU's time per field do not change (music keeps its tempo).
+ * 100 = original timing; every call is then a no-op. Guest thread only. */
+void rtl_cpu_speed_set(unsigned percent);
+unsigned rtl_cpu_speed(void);
+uint64_t rtl_cpu_speed_view(uint64_t raw);        /* clock as beam/APU see it */
+uint64_t rtl_cpu_speed_raw_clocks(uint64_t real); /* real time (DMA) in raw CPU clocks */
+void rtl_cpu_speed_settle(void);   /* between instructions: CPU clock := its view */
+void rtl_cpu_speed_mark(void);     /* the clock now is real time (after a park/jump) */
+void rtl_cpu_speed_frame_begin(void);
+void rtl_cpu_speed_stats(uint64_t *fields, uint64_t *fields_helped, uint64_t *clocks_returned);
 double RtlLastFramePeriods(void);
 bool rtl_apu_extended_frame_timing(void);
 void rtl_apu_snapshot_pacing(uint64_t *frame_start_master, uint8_t *frame_time_valid);

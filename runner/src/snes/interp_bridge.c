@@ -36,6 +36,8 @@
  * Scoped to the interp tier — the compiled path never enters here. */
 extern Snes *g_snes;
 extern uint64_t g_apu_last_sync_master;   /* common_rtl.c — keep synced so a bounce's accurate-mode delta excludes interp opcodes */
+void rtl_cpu_speed_mark(void);   /* gabbycat4, common_rtl.c */
+void rtl_cpu_speed_settle(void);
 extern int g_interp_apu_driving;          /* common_rtl.c — suppresses the per-touch synthetic catch-up while set */
 #ifdef SNES_COSIM
 extern int cosim_apu_shared_clock(void);  /* common_rtl.c — SNES_COSIM_APU_SHARED touch-only APU pacing */
@@ -2440,6 +2442,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                          * the title task's real work). Use the variant's
                          * real step so the FF lands on the same read the
                          * LLE makes when it detects the vblank edge. */
+                        rtl_cpu_speed_settle();   /* gabbycat4: target on the real beam grid */
                         const uint64_t step = is_long ? 48u : 42u;
                         uint64_t target = 0;
                         if (is_bpl && v >= 1u && v < 225u) {
@@ -2507,6 +2510,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                             }
                             cpu->master_cycles = target;
                             snes_sync_master_clock_parked(g_snes, target);
+                            rtl_cpu_speed_mark();   /* gabbycat4: skipped wait = real time */
                         }
                     }
                 }

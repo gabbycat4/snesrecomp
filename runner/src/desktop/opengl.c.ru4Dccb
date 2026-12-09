@@ -1,0 +1,51 @@
+--- runner/src/desktop/opengl.c
++++ runner/src/desktop/opengl.c
+@@ -848,20 +1182,35 @@
+ 
+   /* The framework's own aspect maths, rather than a per-game copy: it knows
+    * all three pixel aspects the config offers, and centres on both axes. */
++  /* gabbycat4 GPU layers: while a port uses them, every picture of that
++   * native size (or an exact multiple) is placed from the native size, so
++   * layer pictures and ordinary pictures land on the same screen pixels. */
++  const SnesGpuLayerFrame *layers = title_ui ? NULL : g_l_frame;
++  g_l_frame = NULL;
++  int place_w = g_draw_width, place_h = g_draw_height;
++  if (!title_ui && g_l_native_w > 0 && g_draw_width % g_l_native_w == 0 &&
++      g_draw_height % g_l_native_h == 0 &&
++      g_draw_width / g_l_native_w == g_draw_height / g_l_native_h) {
++    place_w = g_l_native_w; place_h = g_l_native_h;
++  }
+   SnesDisplayViewport viewport;
+   SnesDisplayAspect_ComputeViewport(
+-      g_draw_width, g_draw_height, drawable_width, drawable_height,
++      place_w, place_h, drawable_width, drawable_height,
+       title_ui ? kSnesDisplayAspect_SquarePixels8x7 : SnesDisplayAspect_Clamp(g_config.display_aspect),
+-      !title_ui && g_config.ignore_aspect_ratio, false, &viewport);
++      !title_ui && g_config.ignore_aspect_ratio, !title_ui && g_tv && !g_tv_fill, &viewport);
+   if (!title_ui && g_compute_viewport)
+-    g_compute_viewport(g_draw_width, g_draw_height, drawable_width, drawable_height, &viewport);
++    g_compute_viewport(place_w, place_h, drawable_width, drawable_height, &viewport);
+ 
+   double upload_start = timed ? MonotonicSeconds() : 0;
+   int resized = g_draw_width != g_texture.width || g_draw_height != g_texture.height;
+   GlTextureWithSize image = g_texture;
+   SnesHdGpuImage hd_image;
+   bool enhanced = false;
+-  if (!title_ui && g_hd_frame && g_config.mode7.enabled) {
++  if (layers && LayersCompose(layers)) {
++    image = (GlTextureWithSize){g_l_scene_tex, g_l_fbo_w, g_l_fbo_h};
++    enhanced = true;
++  }
++  if (!enhanced && !title_ui && g_hd_frame && g_config.mode7.enabled) {
+     if (!g_hd_tried) { g_hd_gpu = SnesHdGpuCreate(); g_hd_tried = true; }
+     enhanced = SnesHdGpuRender(g_hd_gpu, g_hd_frame, g_config.mode7.scale,
+         (unsigned)viewport.width, (unsigned)viewport.height,
+@@ -890,7 +1239,7 @@
+   if (title_ui || g_glsl_shader == NULL) {
+     glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+     glUseProgram(g_program);
+-    int filter = !title_ui && g_config.linear_filtering ? GL_LINEAR : GL_NEAREST;
++    int filter = !title_ui && g_config.linear_filtering && !g_tv ? GL_LINEAR : GL_NEAREST;
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+     glBindVertexArray(title_ui ? g_ui_VAO : g_VAO);

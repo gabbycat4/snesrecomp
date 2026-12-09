@@ -66,7 +66,8 @@ const char *rtl_game_title(void) {
 }
 
 static void rtl_snes_charge_master_cycles(Snes *snes, uint64_t clocks) {
-  g_cpu.master_cycles += clocks;
+  /* gabbycat4 faster CPU: DMA time is real time, the beam must see `clocks`. */
+  g_cpu.master_cycles += rtl_cpu_speed_raw_clocks(clocks);
   snes_sync_master_clock(snes, g_cpu.master_cycles);
 }
 

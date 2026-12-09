@@ -43,3 +43,58 @@ void OpenGLRenderer_RequestScreenshot(void);
 #ifdef __cplusplus
 }
 #endif
+
+/* ── gabbycat4: GPU layers (smooth motion) ─────────────────────────────────
+ * A port that knows its picture as a few native-size layers hands them to the
+ * presenter instead of one finished picture; the graphics card places each
+ * layer at its own sub-pixel position (output units = 1/scale native pixel)
+ * and composes them by depth. The CPU builds the layers once per game field;
+ * every in-between picture is then only positions. Only the OpenGL presenter
+ * offers this; everything else keeps the ordinary picture path.
+ *
+ * Texels of SPRITE and SCENE layers are pairs of uint16:
+ *   [0] SNES colour (bit 0-14, looked up in the frame's lut) | 0x8000 when
+ *       the texel is drawn (0x8000 clear = transparent);
+ *   [1] SCENE: depth, larger wins (ties keep the first drawn);
+ *       SPRITE: bit 12-15 depth against the scene, bit 0-11 rank among the
+ *       sprite layers (smaller wins, like the SNES sprite order).
+ * The sprite layers are first resolved among themselves (rank), then the
+ * winner competes with the scene at depth (bits 12-15 << 12 | 0xffe), so a
+ * scene texel of the same depth (low bits 0xfff) stays in front.
+ * OVERLAY layers are ARGB (alpha < 128 = transparent) and go on top. */
+enum { kSnesGpuLayerScene = 0, kSnesGpuLayerSprite = 1, kSnesGpuLayerOverlay = 2 };
+typedef struct SnesGpuLayer {
+  const void *texels;          /* uint16 pairs, or uint32 ARGB for OVERLAY */
+  int width, height, stride;   /* stride in texels */
+  unsigned slot;               /* texture cache slot, 0..63 */
+  unsigned long long version;  /* same slot + version: no upload */
+  int kind;
+  int x, y;                    /* top-left in output units */
+  int clip_x0, clip_y0, clip_x1, clip_y1; /* output units; x1 <= x0: no clip */
+} SnesGpuLayer;
+typedef struct SnesGpuLayerFrame {
+  int native_w, native_h, scale;  /* output = native * scale units */
+  const uint32_t *lut;            /* 32768 ARGB colours for SNES colours */
+  unsigned long long lut_version;
+  unsigned count;
+  const SnesGpuLayer *layers;
+} SnesGpuLayerFrame;
+/* Units per native pixel the presenter can draw for a native_w x native_h
+ * picture now (floor of the on-screen scale, at most 8), or 0 when layers are
+ * not available (not OpenGL, scale < 2, SNESRECOMP_GPU_LAYERS=0). A nonzero
+ * answer also makes ordinary pictures of that native size (or an exact
+ * multiple) use the same on-screen placement, so the two paths line up. */
+int snesrecomp_gpu_layers_scale(int native_w, int native_h);
+/* Layers are not wanted any more (ordinary placement again). */
+void snesrecomp_gpu_layers_off(void);
+/* Use these layers instead of the pixels for the picture being drawn now
+ * (between BeginDraw and EndDraw; read during EndDraw only). */
+void snesrecomp_gpu_layers_submit(const SnesGpuLayerFrame *frame);
+/* Totals since start: layer pictures, texture uploads, bytes uploaded. */
+/* gabbycat4 TV mode (host_main.c snesrecomp_tv_mode_set): whole-number scaling, nearest. */
+void snesrecomp_opengl_set_tv(int on);
+/* TV mode filling the screen: no whole-number scaling (bigger; pixels of
+ * slightly uneven size). Call with snesrecomp_tv_mode_set. */
+void snesrecomp_opengl_set_tv_fill(int on);
+void snesrecomp_gpu_layers_stats(unsigned long long *pictures, unsigned long long *uploads,
+                                 unsigned long long *bytes);

@@ -1065,6 +1065,10 @@ void PpuDrawDetachedLine(Ppu *ppu, int line) {
   ppu->timeOver = time_over;
 }
 
+/* Title/host observer of the live per-line register state (the state each
+ * scanline is drawn with, HDMA included). NULL = off; costs one branch. */
+void (*g_ppu_line_observer)(Ppu *ppu, int line);
+
 static void PpuRunLineJob(Ppu* ppu, int line, bool pixels, bool live) {
   /* Writes from here to the next ppu_runLine land on line + 1; no register
    * write happens inside a line's render. */
@@ -1074,6 +1078,7 @@ static void PpuRunLineJob(Ppu* ppu, int line, bool pixels, bool live) {
     /* Per-line HDMA state must be captured here, not at end-of-frame: games can
      * rewrite windows and scroll registers before every scanline. */
     debug_server_on_ppu_line(line);
+    if (g_ppu_line_observer) g_ppu_line_observer(ppu, line);
     /* Snapshot the OAM the scanline renderer is about to consume, once per
      * frame, on whichever line the host actually starts with.
      *

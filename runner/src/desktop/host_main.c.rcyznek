@@ -1,0 +1,63 @@
+--- runner/src/desktop/host_main.c
++++ runner/src/desktop/host_main.c
+@@ -1629,12 +1642,21 @@
+   int presentation_w = g_snes_width, presentation_h = g_snes_height;
+   if (g_game->presentation_geometry)
+     g_game->presentation_geometry(g_snes_width, g_snes_height, &presentation_w, &presentation_h);
+-  g_renderer_funcs.BeginDraw(presentation_w * render_scale,
+-                             presentation_h * render_scale,
+-                             &present_buffer, &present_pitch);
++  if (g_compose_only) {
++    if (presentation_w > 0 && presentation_h > 0 &&
++        presentation_w * render_scale <= kSnesDesktopMaxFrameWidth &&
++        presentation_h * render_scale <= 480) {
++      present_buffer = g_compose_only_buffer;
++      present_pitch = presentation_w * render_scale * 4;
++    }
++  } else {
++    g_renderer_funcs.BeginDraw(presentation_w * render_scale,
++                               presentation_h * render_scale,
++                               &present_buffer, &present_pitch);
++  }
+   ProfileEnd(kProfileAcquire, profile_start);
+   if (!present_buffer) {
+-    g_renderer_funcs.EndDraw();
++    if (!g_compose_only) g_renderer_funcs.EndDraw();
+     return;
+   }
+ 
+@@ -4967,8 +5286,19 @@
+      * whole crash-capture pipeline (minidump + report + crash copy). */
+     host_report_crash_test_tick();
+ 
++    /* gabbycat4 second core: events may load states, reset or open menus;
++     * handle them only while the guest is idle. Never WAIT for the guest
++     * here: a button reaches the game at the next field start either way, so
++     * waiting only made the picture late (a hitch per press). If the guest
++     * is still running, the events stay queued and are handled on a later
++     * pass, at the latest right after the field's own join below. */
++    bool events_deferred = false;
++    if (g_emu.state == 1 && EmuEventsNeedIdleGuest() && !EmuTryJoin()) {
++      events_deferred = true;
++      ++g_emu.deferrals;
++    }
+     ProfileStamp event_profile_start = ProfileStart();
+-    while (SDL_PollEvent(&event)) {
++    while (!events_deferred && SDL_PollEvent(&event)) {
+       if (HandleDeviceEvent(&event))
+         continue;
+       switch (event.type) {
+@@ -5411,7 +5774,12 @@
+           fflush(stderr);
+         }
+       }
+-      if (g_turbo || !snes_runahead_run_frame(word))
++      emu_threaded = EmuWanted(paced_custom);
++      if (!emu_threaded) EmuDiscard();
++      emu_word = word;
++      if (emu_threaded && EmuTake()) {
++        /* The worker already ran this field (with the previous field's input). */
++      } else if (g_turbo || !snes_runahead_run_frame(word))
+         RtlRunFrame(word);
+       else
+         runahead_captured = true;   /* it rasterised the speculated frame */

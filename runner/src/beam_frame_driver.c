@@ -118,7 +118,10 @@ static uint64_t next_irq_latch(void) {
 
 /* Parked time: the beam, APU and coprocessors advance; the CPU does not. */
 static void advance_parked(uint64_t until) {
+  rtl_cpu_speed_settle();          /* gabbycat4: scale the CPU's time first, */
+  if (until < g_cpu.master_cycles) until = g_cpu.master_cycles;
   g_cpu.master_cycles = until;
+  rtl_cpu_speed_mark();            /* parked time itself is real time */
   snes_refresh_exempt();
   snes_sync_master_clock_parked(g_snes, g_cpu.master_cycles);
   cart_sync_coprocessors(g_snes->cart, g_cpu.master_cycles);
@@ -152,6 +155,7 @@ static void run_interrupt(uint32_t vector, uint64_t deadline) {
   cpu_push_interrupt_frame_at(&g_cpu, s_resume_pc);
   interp_bridge_set_master_deadline(deadline);
   (void)interp_bridge_run_interrupt(&g_cpu, vector);
+  rtl_cpu_speed_settle();   /* gabbycat4 faster CPU */
   /* A deadline left armed stays true for every AOT block prologue afterwards
    * and turns each compiled body into an immediate yield. */
   interp_bridge_set_master_deadline(0);
@@ -408,6 +412,8 @@ void snes_beam_frame_driver_run_frame(void) {
    * $0F after it, and two of every seven gameplay frames drew black. */
   frame_end = g_snes->beamMasterLast + clocks_to_field_end();
 
+  rtl_cpu_speed_frame_begin();   /* gabbycat4 faster CPU: new field */
+
   if (booting) {
     s_resume_pc = reset_vector();
     if (reset_clock_rule() && g_cpu.master_cycles < BFD_RESET_CLOCKS)
@@ -452,6 +458,7 @@ void snes_beam_frame_driver_run_frame(void) {
       interp_bridge_set_irq_deadline(NULL);
       interp_bridge_set_master_deadline(0);
       update_resume_pc();
+      rtl_cpu_speed_settle();   /* gabbycat4: the field holds more CPU work */
       if (interp_bridge_lle_took_wai())
         s_wai_halted = true;
     }
@@ -543,6 +550,14 @@ void snes_beam_frame_driver_draw_ppu_frame_observed(
       observer(g_ppu, (unsigned)line, context);
   }
   ppu_rasterRenderEnd(g_ppu);
+}
+
+/* gabbycat4: faster CPU option, forwarded to common_rtl (see there). */
+void snes_beam_frame_driver_set_cpu_speed(unsigned percent) { rtl_cpu_speed_set(percent); }
+unsigned snes_beam_frame_driver_cpu_speed(void) { return rtl_cpu_speed(); }
+void snes_beam_frame_driver_cpu_speed_stats(uint64_t *fields, uint64_t *fields_helped,
+                                            uint64_t *clocks_returned) {
+  rtl_cpu_speed_stats(fields, fields_helped, clocks_returned);
 }
 
 void snes_beam_frame_driver_reset(void) {

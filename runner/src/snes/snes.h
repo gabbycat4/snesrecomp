@@ -178,6 +178,10 @@ static inline bool snes_set_cpu_read_clocked(Snes *snes, bool clocked) {
  * step that can jump over h=1024 and drop that line's HDMA transfer (SimCity
  * scenario view: every 4th scanline one line late, issue #63). */
 void snes_set_master_clock_charge_hook(SnesMasterClockChargeHook hook);
+/* gabbycat4: optional filter applied to the clock passed to
+ * snes_sync_master_clock (faster-CPU option; see common_rtl.h). */
+typedef uint64_t (*SnesMasterClockSyncFilter)(uint64_t master_clock);
+void snes_set_master_clock_sync_filter(SnesMasterClockSyncFilter filter);
 /* Notified on every direct WRAM store that bypasses cpu_write8/16 (WMDATA
  * $2180, snes_write's WRAM and mirror stores, i.e. DMA A-bus writes). */
 void snes_set_wram_write_log_hook(SnesWramWriteLogHook hook);
