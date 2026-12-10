@@ -2278,6 +2278,39 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
             bridge_apu_flush(cpu);
             return 1;
         }
+        /* Eye-comfort fork (Dec 10 2026): a NESTED frame (compiled code ->
+         * interpreter) under an AUTO-QUIESCENT scheduler samples the same two
+         * conditions as its owner -- IRQ line asserted with I clear, or the
+         * field deadline -- and yields at THIS instruction boundary exactly as
+         * a region-paced compiled block does (deadline-style unwind: every
+         * frame passes it on, the scheduler publishes the resume PC, the host
+         * takes the IRQ / ends the field, then interpretation resumes here).
+         * Without it a long nested run (FFMQ text engine reached from compiled
+         * handlers) took the raster IRQ late: $00:B82A times itself off the
+         * beam counter and the late value PLPs m=0 -> BRK at $00:B846.
+         * SNESRECOMP_QUIESCENT_NESTED_WAIT=0 = old behaviour. */
+        {
+            static int s_qn_yield = -1;
+            if (s_qn_yield < 0) {
+                const char *_e = getenv("SNESRECOMP_QUIESCENT_NESTED_WAIT");
+                s_qn_yield = (_e && _e[0] == '0') ? 0 : 1;
+            }
+            /* No `steps` guard (unlike the owner): an IRQ that asserted
+             * during the compiled JSR into this frame must be taken before
+             * its first instruction; the resume happens in the owner. */
+            if (s_qn_yield && !yield_pc && !stop_on_rti &&
+                s_interp_bridge_depth > 1 &&
+                s_lle_sched_depth > 0 && !s_sched_yield_pc && g_snes &&
+                ((!in.i && !cli_shadow_now && g_snes->inIrq) ||
+                 (s_lle_master_deadline &&
+                  cpu->master_cycles >= s_lle_master_deadline))) {
+                lle_unwind_arm(pc_before, s_interp_bridge_depth - 1, 1,
+                               INTERP_RESUME_SITE_DEADLINE, in.sp);
+                sync_interp_to_cpu(&in, cpu);
+                bridge_apu_flush(cpu);
+                return 1;
+            }
+        }
         /* Star Ocean battle $00D9 work-wait specialization. This does not skip
          * the wait; it executes the LDA $00D9 / BEQ loop with the same master
          * timing and IRQ/deadline sampling, but avoids the full interpreter bus
@@ -2804,11 +2837,28 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          * loop back in bank $00 while yield_pc is given as $80:80A1, so an exact
          * compare never matches — the interp spins the vblank wait to the step
          * cap and bails (JP boot froze here at Task0 state=3). */
+        /* Eye-comfort fork (Dec 10 2026): a NESTED frame under an
+         * AUTO-QUIESCENT scheduler (run_until_quiescent: no yield PC, so
+         * s_sched_yield_pc stays 0) is in the same position as one under a
+         * contract scheduler: the IRQ/NMI that ends an interrupt wait is
+         * delivered by the outer frame, below it on the host stack. Without a
+         * hand-off the wait spins to the step cap (FFMQ text engine $00:9D75
+         * reached from compiled handlers -> $0C:8009 wait, 2.3 s, then BRK).
+         * Let the stable-poll / joypad-wait detectors run there too; they arm
+         * the unwind one frame out, and the quiescent owner resumes
+         * interpreting the wait where interrupts and deadlines are serviced.
+         * SNESRECOMP_QUIESCENT_NESTED_WAIT=0 = old behaviour. */
+        static int s_quiescent_nested_wait = -1;
+        if (s_quiescent_nested_wait < 0) {
+            const char *_e = getenv("SNESRECOMP_QUIESCENT_NESTED_WAIT");
+            s_quiescent_nested_wait = (_e && _e[0] == '0') ? 0 : 1;
+        }
         const int _cooperative_poll = s_poll_gate &&
             ((yield_pc && !auto_quiescent) ||
              (!yield_pc && s_lle_sched_depth > 0 &&
-              s_sched_yield_pc && s_sched_yield_pc != 0xFFFFFFFEu &&
-              s_interp_bridge_depth > 1));
+              s_interp_bridge_depth > 1 &&
+              ((s_sched_yield_pc && s_sched_yield_pc != 0xFFFFFFFEu) ||
+               (!s_sched_yield_pc && s_quiescent_nested_wait))));
         const uint8_t _poll_op =
             _cooperative_poll
                 ? bridge_peek8(cpu, pc_before) : 0;

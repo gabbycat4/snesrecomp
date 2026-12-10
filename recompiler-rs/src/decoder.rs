@@ -813,6 +813,53 @@ fn pea_ptrcall_return_pc(
     (pea_operand + 1) & 0xFFFF
 }
 
+/// Eye-comfort fork (Dec 10 2026): a call continuation whose first instruction
+/// does not decode by M/X and sets both M and X completely makes the callee's
+/// exit width irrelevant to the caller:
+///   PLP          (restores the P of a PHP this function executed: `p_stack` top)
+///   REP #$30 / SEP #$30 (any operand with both M and X bits)
+/// Emitted code applies these to the RUNTIME P (modify_p_via_mirrors /
+/// cpu_p_to_mirrors), so the static key of the continuation instruction is never
+/// used for them, and the key after them equals the runtime state. The caller
+/// continues as if the callee preserved M/X (the non-stopping decode), instead of
+/// being truncated to LLE. Requires the usual call contract (balanced stack).
+/// SNESRECOMP_WIDTH_INSENSITIVE_CONT=0 restores the old truncation.
+fn width_insensitive_continuation(
+    rom: &[u8],
+    mapping: RomMapping,
+    bank: u32,
+    pc16: u32,
+    p_stack: &[(u8, u8)],
+) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("SNESRECOMP_WIDTH_INSENSITIVE_CONT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    }) {
+        return false;
+    }
+    let pc16 = pc16 & 0xFFFF;
+    let Some(off) = rom_offset_opt(mapping, bank, pc16) else {
+        return false;
+    };
+    let Some(&op) = rom.get(off) else {
+        return false;
+    };
+    match op {
+        // A PHP at the depth cap is not pushed by post_state, so the top could
+        // be stale there: only trust a stack below the cap.
+        0x28 => !p_stack.is_empty() && p_stack.len() < PHP_STACK_MAX_DEPTH,
+        0xC2 | 0xE2 => {
+            let Some(off2) = rom_offset_opt(mapping, bank, (pc16 + 1) & 0xFFFF) else {
+                return false;
+            };
+            rom.get(off2).is_some_and(|&operand| operand & 0x30 == 0x30)
+        }
+        _ => false,
+    }
+}
+
 /// Compute (DecodeKey, edge_kind) successor tuples for one decoded insn. Port of
 /// `_labeled_successors`.
 fn labeled_successors(
@@ -962,7 +1009,10 @@ fn labeled_successors(
                 }
             }
         }
-        if env.stop_on_unknown_callee_exit && !callee_exit_known {
+        if env.stop_on_unknown_callee_exit
+            && !callee_exit_known
+            && !width_insensitive_continuation(_rom, mapping, bank, eff_next_pc, &post_p_stack)
+        {
             if let Some(target_pc24) = target_pc24 {
                 let item = (insn.addr & 0xFFFFFF, target_pc24, post_m & 1, post_x & 1);
                 if !unknown_callee_exit_sites.contains(&item) {
@@ -1534,7 +1584,16 @@ pub fn decode_function(
                                 None => missing_targets.push(target),
                             }
                         }
-                        if !missing_targets.is_empty() && env.stop_on_unknown_callee_exit {
+                        if !missing_targets.is_empty()
+                            && env.stop_on_unknown_callee_exit
+                            && !width_insensitive_continuation(
+                                rom,
+                                mapping,
+                                bank,
+                                next_pc,
+                                &key.p_stack,
+                            )
+                        {
                             for target in missing_targets {
                                 let item = (insn.addr & 0xFFFFFF, target, site_m, site_x);
                                 if !graph.unknown_callee_exit_sites.contains(&item) {
@@ -1823,37 +1882,44 @@ pub fn decode_function(
                             None => missing_targets.push(target_pc24),
                         }
                     }
-                    let labeled_succ =
-                        if !missing_targets.is_empty() && env.stop_on_unknown_callee_exit {
-                            for target_pc24 in missing_targets {
-                                let item = (insn.addr & 0xFFFFFF, target_pc24, site_m, site_x);
-                                if !graph.unknown_callee_exit_sites.contains(&item) {
-                                    graph.unknown_callee_exit_sites.push(item);
-                                }
+                    let labeled_succ = if !missing_targets.is_empty()
+                        && env.stop_on_unknown_callee_exit
+                        && !width_insensitive_continuation(
+                            rom,
+                            mapping,
+                            bank,
+                            (pc + insn.length as u32) & 0xFFFF,
+                            &key.p_stack,
+                        ) {
+                        for target_pc24 in missing_targets {
+                            let item = (insn.addr & 0xFFFFFF, target_pc24, site_m, site_x);
+                            if !graph.unknown_callee_exit_sites.contains(&item) {
+                                graph.unknown_callee_exit_sites.push(item);
                             }
-                            Vec::new()
-                        } else {
-                            if !missing_targets.is_empty() || return_modes.is_empty() {
-                                return_modes.insert((site_m, site_x));
-                            }
-                            let mut modes: Vec<_> = return_modes.into_iter().collect();
-                            modes.sort();
-                            let return_pc = (pc + insn.length as u32) & 0xFFFF;
-                            modes
-                                .into_iter()
-                                .map(|(m, x)| {
-                                    (
-                                        DecodeKey::with_stack(
-                                            addr24(bank, return_pc),
-                                            m & 1,
-                                            x & 1,
-                                            key.p_stack.clone(),
-                                        ),
-                                        "fall",
-                                    )
-                                })
-                                .collect()
-                        };
+                        }
+                        Vec::new()
+                    } else {
+                        if !missing_targets.is_empty() || return_modes.is_empty() {
+                            return_modes.insert((site_m, site_x));
+                        }
+                        let mut modes: Vec<_> = return_modes.into_iter().collect();
+                        modes.sort();
+                        let return_pc = (pc + insn.length as u32) & 0xFFFF;
+                        modes
+                            .into_iter()
+                            .map(|(m, x)| {
+                                (
+                                    DecodeKey::with_stack(
+                                        addr24(bank, return_pc),
+                                        m & 1,
+                                        x & 1,
+                                        key.p_stack.clone(),
+                                    ),
+                                    "fall",
+                                )
+                            })
+                            .collect()
+                    };
                     let succ: Vec<DecodeKey> = labeled_succ
                         .iter()
                         .map(|(successor, _)| successor.clone())
@@ -4745,6 +4811,48 @@ mod tests {
         assert_eq!(graph.len(), 1);
         assert!(graph.unknown_callee_exit_sites.is_empty());
         assert!(graph.get(&k(0x8000)).unwrap().successors.is_empty());
+    }
+
+    // Eye-comfort fork (Dec 10 2026): width-insensitive call continuations.
+    fn stop_env() -> DecodeEnv<'static> {
+        DecodeEnv {
+            stop_on_unknown_callee_exit: true,
+            ..DecodeEnv::default()
+        }
+    }
+
+    #[test]
+    fn plp_after_unknown_callee_continues_with_pushed_widths() {
+        // PHP; JSR $9000 (exit unknown); PLP; RTS
+        let rom = rom_at_8000(&[0x08, 0x20, 0x00, 0x90, 0x28, 0x60]);
+        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &stop_env());
+        assert!(graph.unknown_callee_exit_sites.is_empty());
+        assert_eq!(graph.len(), 4);
+        assert_eq!(analyze_function_exit_mx(&graph, None), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn rep_30_after_unknown_callee_continues() {
+        // JSR $9000 (exit unknown); REP #$30; RTS -> exit M0X0
+        let rom = rom_at_8000(&[0x20, 0x00, 0x90, 0xC2, 0x30, 0x60]);
+        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &stop_env());
+        assert!(graph.unknown_callee_exit_sites.is_empty());
+        assert_eq!(graph.len(), 3);
+        assert_eq!(analyze_function_exit_mx(&graph, None), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn partial_rep_or_unpaired_plp_after_unknown_callee_still_truncates() {
+        // REP #$20 leaves X unknown.
+        let rom = rom_at_8000(&[0x20, 0x00, 0x90, 0xC2, 0x20, 0x60]);
+        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &stop_env());
+        assert_eq!(graph.unknown_callee_exit_sites.len(), 1);
+        assert_eq!(graph.len(), 1);
+        // PLP without a PHP in this function restores an unknown P.
+        let rom = rom_at_8000(&[0x20, 0x00, 0x90, 0x28, 0x60]);
+        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &stop_env());
+        assert_eq!(graph.unknown_callee_exit_sites.len(), 1);
+        assert_eq!(graph.len(), 1);
     }
 
     #[test]
