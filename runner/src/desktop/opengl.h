@@ -78,6 +78,11 @@ typedef struct SnesGpuLayerFrame {
   unsigned long long lut_version;
   unsigned count;
   const SnesGpuLayer *layers;
+  /* gabbycat4 Dec 10: soften the composed picture by this much (0 = off, 1 = full
+   * 3x3 tent blur at output resolution; samples radius output units apart, 1 or 2).
+   * FFMQ uses it to make a still picture look like a moving one. */
+  float soften;
+  int soften_radius;
 } SnesGpuLayerFrame;
 /* Units per native pixel the presenter can draw for a native_w x native_h
  * picture now (floor of the on-screen scale, at most 8), or 0 when layers are

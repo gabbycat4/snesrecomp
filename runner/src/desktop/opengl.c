@@ -473,6 +473,8 @@ static double g_l_compose_ms, g_l_compose_max_ms;
 static GLuint g_l_prog[3], g_l_vao, g_l_lut, g_l_scene_fbo, g_l_scene_tex,
               g_l_sprite_fbo, g_l_sprite_tex, g_l_depth;
 static int g_l_fbo_w, g_l_fbo_h;
+static GLuint g_l_soft_prog, g_l_soft_fbo, g_l_soft_tex, g_l_out_tex;   /* Dec 10 soften pass */
+static int g_l_soft_w, g_l_soft_h;
 static unsigned long long g_l_lut_version = ~0ull;
 static bool g_l_tried, g_l_ok, g_l_env_read, g_l_env_off;
 static bool g_tv;   /* gabbycat4 TV mode: whole-number scaling, no linear filter */
@@ -570,6 +572,10 @@ static void LayersDestroy(void) {
   if (g_l_scene_tex) glDeleteTextures(1, &g_l_scene_tex);
   if (g_l_sprite_tex) glDeleteTextures(1, &g_l_sprite_tex);
   if (g_l_depth) glDeleteRenderbuffers(1, &g_l_depth);
+  if (g_l_soft_prog) glDeleteProgram(g_l_soft_prog);
+  if (g_l_soft_fbo) glDeleteFramebuffers(1, &g_l_soft_fbo);
+  if (g_l_soft_tex) glDeleteTextures(1, &g_l_soft_tex);
+  g_l_soft_prog = g_l_soft_fbo = g_l_soft_tex = g_l_out_tex = 0; g_l_soft_w = g_l_soft_h = 0;
   g_l_vao = g_l_lut = g_l_scene_fbo = g_l_sprite_fbo = g_l_scene_tex = g_l_sprite_tex = g_l_depth = 0;
   g_l_fbo_w = g_l_fbo_h = 0; g_l_lut_version = ~0ull; g_l_tried = g_l_ok = false;
 }
@@ -663,6 +669,56 @@ static void LayerDraw(GLuint prog, const SnesGpuLayer *L, int scale, int w, int 
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
+/* Dec 10: soften pass (scene texture -> soft texture), amount 0..1. */
+static bool LayersSoften(int w, int h, float amount, int radius) {
+  if (!g_l_soft_prog) {
+    static const char *soft_fs = "#version 330 core\n"
+      "uniform sampler2D tex; uniform float amount; uniform int radius; uniform ivec2 tsize;\n"
+      "out vec4 result;\n"
+      "void main(void) {"
+      "  ivec2 p = ivec2(gl_FragCoord.xy);"
+      "  vec3 c = texelFetch(tex, p, 0).rgb, s = vec3(0.0);"
+      "  for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {"
+      "    float w = float((2 - abs(dx)) * (2 - abs(dy)));"
+      "    ivec2 q = clamp(p + ivec2(dx, dy) * radius, ivec2(0), tsize - 1);"
+      "    s += w * texelFetch(tex, q, 0).rgb;"
+      "  }"
+      "  result = vec4(mix(c, s / 16.0, amount), 1.0);"
+      "}\n";
+    g_l_soft_prog = LayerProgram(soft_fs);
+    if (!g_l_soft_prog) return false;
+  }
+  if (w != g_l_soft_w || h != g_l_soft_h) {
+    if (!g_l_soft_fbo) { glGenFramebuffers(1, &g_l_soft_fbo); glGenTextures(1, &g_l_soft_tex); }
+    glBindTexture(GL_TEXTURE_2D, g_l_soft_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_l_soft_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_l_soft_tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      return false;
+    }
+    g_l_soft_w = w; g_l_soft_h = h;
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, g_l_soft_fbo);
+  glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND);
+  glViewport(0, 0, w, h);
+  glUseProgram(g_l_soft_prog);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, g_l_scene_tex);
+  glUniform1i(glGetUniformLocation(g_l_soft_prog, "tex"), 0);
+  glUniform1f(glGetUniformLocation(g_l_soft_prog, "amount"), amount);
+  glUniform1i(glGetUniformLocation(g_l_soft_prog, "radius"), radius < 1 ? 1 : radius > 4 ? 4 : radius);
+  glUniform2i(glGetUniformLocation(g_l_soft_prog, "tsize"), w, h);
+  glUniform2f(glGetUniformLocation(g_l_soft_prog, "target"), (float)w, (float)h);
+  glUniform4f(glGetUniformLocation(g_l_soft_prog, "rect"), 0.0f, 0.0f, (float)w, (float)h);
+  glBindVertexArray(g_l_vao);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  return true;
+}
+
 /* Compose the submitted layers into the scene texture. */
 static bool LayersComposeInner(const SnesGpuLayerFrame *f);
 static bool LayersCompose(const SnesGpuLayerFrame *f) {
@@ -738,6 +794,9 @@ static bool LayersComposeInner(const SnesGpuLayerFrame *f) {
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_DEPTH_TEST);
   glDepthFunc(GL_LESS); glClearDepth(1.0);
+  g_l_out_tex = g_l_scene_tex;
+  if (f->soften > 0.004f && LayersSoften(w, h, f->soften > 1.0f ? 1.0f : f->soften, f->soften_radius))
+    g_l_out_tex = g_l_soft_tex;
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glBindVertexArray(g_VAO);
   ++g_l_pictures;
@@ -868,7 +927,7 @@ static void OpenGLRenderer_EndDraw(void) {
   bool custom_hd = false;
   bool layered = false;
   if (layers && LayersCompose(layers)) {
-    image = (GlTextureWithSize){g_l_scene_tex, g_l_fbo_w, g_l_fbo_h};
+    image = (GlTextureWithSize){g_l_out_tex ? g_l_out_tex : g_l_scene_tex, g_l_fbo_w, g_l_fbo_h};
     enhanced = layered = true;
   }
   if (!enhanced && g_config.mode7.enabled && (g_hd_surface || g_hd_frame)) {
