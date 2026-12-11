@@ -49,6 +49,13 @@ void cpu_set_stage_window_store_hook(CpuStageWindowStoreHook hook) {
     g_stage_window_store_hook = hook;
 }
 
+static CpuWramStoreFilter g_wram_store_filter;
+static int32_t g_wram_store_filter_off = -1;
+void cpu_set_wram_store_filter(uint32_t ram_off, CpuWramStoreFilter filter) {
+    g_wram_store_filter_off = filter ? (int32_t)ram_off : -1;
+    g_wram_store_filter = filter;
+}
+
 /* ── Scoped write-log ring (dev, env-gated) ────────────────────────────────
  * Captures the exact guest write sequence (WRAM + hardware regs) performed
  * while a scope is armed. BOTH engines funnel here: the AOT body calls
@@ -576,6 +583,8 @@ void cpu_write8(CpuState *cpu, uint8 bank, uint16 addr, uint8 v) {
     }
     int off = cpu_wram_offset(bank, addr);
     if (off >= 0) {
+        if (g_wram_store_filter && off == g_wram_store_filter_off)
+            v = g_wram_store_filter((uint32_t)off, v);
         uint8 old = cpu->ram[off];
         cpu->ram[off] = v;
         /* Optional title hook for game-specific stage-window tracking. */
@@ -666,6 +675,10 @@ void cpu_write16(CpuState *cpu, uint8 bank, uint16 addr, uint16 v) {
         }
     }
     if (off >= 0 && off + 1 < 0x20000) {
+        if (g_wram_store_filter && off == g_wram_store_filter_off)
+            v = (uint16)((v & 0xFF00) | g_wram_store_filter((uint32_t)off, (uint8)v));
+        else if (g_wram_store_filter && off + 1 == g_wram_store_filter_off)
+            v = (uint16)((v & 0x00FF) | (uint16)g_wram_store_filter((uint32_t)off + 1, (uint8)(v >> 8)) << 8);
         uint16 old = (uint16)cpu->ram[off]
                    | ((uint16)cpu->ram[off + 1] << 8);
         cpu->ram[off]     = (uint8)(v & 0xFF);

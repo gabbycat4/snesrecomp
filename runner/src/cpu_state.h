@@ -33,6 +33,10 @@ extern "C" {
 typedef void (*CpuStageWindowStoreHook)(uint32_t ram_off, uint32_t pc24);
 extern uint32_t g_interp816_cur_pc;
 void cpu_set_stage_window_store_hook(CpuStageWindowStoreHook hook);
+/* gabbycat4: a title may adjust ONE WRAM byte as the guest stores it (compiled and
+ * interpreted stores both pass cpu_write8/16). FFMQ dash: the step speed $1928. */
+typedef uint8_t (*CpuWramStoreFilter)(uint32_t ram_off, uint8_t value);
+void cpu_set_wram_store_filter(uint32_t ram_off, CpuWramStoreFilter filter);
 
 /* Canonical flat g_ram offset for full WRAM and its low-bank mirrors.
  * Returns -1 when the address is not WRAM. Keep every runtime observer on
