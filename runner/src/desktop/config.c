@@ -107,6 +107,11 @@ void ConfigUseStateMenuDefaults(void) {
 void ConfigUseInGameLauncherDefaults(void) {
   kDefaultKbdControls[kKeys_OpenLauncher] = C(SDLK_l);
 }
+/* gabbycat4: Ctrl+M collides with nothing in the table above. Only for a host
+ * with a game_menu, so every other port's KeyMap is unchanged. */
+void ConfigUseGameMenuDefaults(void) {
+  kDefaultKbdControls[kKeys_GameMenu] = C(SDLK_m);
+}
 void ConfigUsePresentationDebugDefaults(void) {
 #if SNESRECOMP_DEBUG_RINGS
   kDefaultKbdControls[kKeys_PresentationDebug] = C(SDLK_F5);
@@ -137,6 +142,7 @@ static const KeyNameId kKeyNameId[] = {
   S(SaveStateMenu), S(Rewind), S(Screenshot), S(OpenLauncher),
   S(ToggleVSync), S(ToggleFrameBlend), S(ToggleRunAhead),
   S(PresentationDebug), S(PresentationStepForward), S(PresentationStepBack),
+  S(GameMenu),
 };
 #undef S
 #undef M
@@ -420,7 +426,8 @@ static int GetIniSection(const char *s) {
    * "Invalid .ini section" on every start. A section this core has no
    * business parsing is not a malformed file. */
   if (StringEqualsNoCase(s, "[Video]") ||
-      StringEqualsNoCase(s, "[Emulation]"))
+      StringEqualsNoCase(s, "[Emulation]") ||
+      StringEqualsNoCase(s, "[Comfort]"))   /* gabbycat4: a port's comfort menu */
     return 9;
   if (StringEqualsNoCase(s, "[Rewind]"))
     return 10;

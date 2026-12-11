@@ -72,6 +72,8 @@ enum {
   kKeys_PresentationDebug,
   kKeys_PresentationStepForward,
   kKeys_PresentationStepBack,
+  /* gabbycat4: the port's own settings panel (SnesDesktopHostGame.game_menu). */
+  kKeys_GameMenu,
   kKeys_Total,
 };
 
@@ -243,6 +245,7 @@ void ConfigUseStateMenuDefaults(void);
 void ConfigUsePresentationDebugDefaults(void);
 /* Opt in before parsing: binds [KeyMap] OpenLauncher to Ctrl+L by default. */
 void ConfigUseInGameLauncherDefaults(void);
+void ConfigUseGameMenuDefaults(void);   /* gabbycat4: Ctrl+M opens the port's game_menu */
 void ParseConfigFile(const char *filename);
 // Re-apply only the [KeyMap] section (launcher hotkey editor wrote it after
 // the initial parse). Keyboard command map is rebuilt; gamepad map and all

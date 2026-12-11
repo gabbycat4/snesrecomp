@@ -383,7 +383,22 @@ typedef struct SnesDesktopHostGame {
   int content_preparation_reports_progress;
   /* App battery/state base; NULL derives it from sram_path, then saves. */
   const char *save_root;
+  /* gabbycat4: the port's own settings panel, opened with [KeyMap] GameMenu
+   * (default Ctrl+M) or the pad chord. The guest is frozen while it is open
+   * (same modal pump as the save-state browser); the panel draws itself. */
+  const struct SnesHostGameMenu *game_menu;
 } SnesDesktopHostGame;
+
+typedef struct SnesHostGameMenu {
+  void (*open)(void);
+  int  (*is_open)(void);
+  void (*close)(void);
+  void (*key_down)(int key, int repeat);          /* SDL keycode */
+  void (*poll_nav)(uint32_t pad, uint32_t ms);    /* SNES_PAD_* bits (snes_overlay_draw.h) */
+  /* ARGB8888 panel, drawn centred over the frozen picture. */
+  int  (*overlay_image)(const uint32_t **pixels, int *width, int *height);
+  uint32_t pad_chord;                             /* 0 = keyboard only */
+} SnesHostGameMenu;
 
 /* The whole program. Returns the process exit code. */
 int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **argv);

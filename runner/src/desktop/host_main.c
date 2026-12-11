@@ -567,6 +567,7 @@ static struct RendererFuncs g_renderer_funcs;
 
 /* Set by the hotkeys; consumed once in the frame loop. */
 static int g_savestate_menu_hotkey;
+static int g_game_menu_hotkey;   /* gabbycat4: SnesDesktopHostGame.game_menu */
 static bool g_state_menu_pad_hotkey;
 static bool g_state_menu_pad_armed;
 static bool g_state_menu_pad_was_held;
@@ -2747,7 +2748,9 @@ static const char *g_raster_inspector_dump;
 static void PresentFrozenWithOverlay(void) {
   const uint32_t *panel = NULL;
   int pw = 0, ph = 0;
-  int is_menu = snes_savestate_menu_overlay_image(&panel, &pw, &ph) && panel;
+  int is_menu = g_game->game_menu && g_game->game_menu->is_open() &&
+                g_game->game_menu->overlay_image(&panel, &pw, &ph) && panel;
+  if (!is_menu) is_menu = snes_savestate_menu_overlay_image(&panel, &pw, &ph) && panel;
   if (!is_menu && !(snes_rewind_overlay_image(&panel, &pw, &ph) && panel))
     panel = NULL;
   const char *inspector_dump = NULL;
@@ -2894,6 +2897,30 @@ static void RunRasterInspector(bool *running, bool selftest) {
   OverlayNoteClosed();
 }
 #endif
+
+/* gabbycat4: the port's settings panel, same modal pump as the browser below:
+ * the guest is frozen, keys go to the panel, the pad navigates it. */
+static void RunGameMenuLoop(bool *running) {
+  const SnesHostGameMenu *m = g_game->game_menu;
+  unsigned frames = 0;
+  host_report_breadcrumb("game menu OPEN - guest frozen until it closes");
+  SetOverlayModal(true);
+  SetAudioPaused(true);
+  while (m->is_open() && *running) {
+    PumpOverlayEvents(running, m->key_down);
+    if (!*running) m->close();
+    m->poll_nav(OverlayNavInputs(), SDL_GetTicks());
+    PresentFrozenWithOverlay();
+    SDL_Delay(8);
+    frames++;
+  }
+  SetOverlayModal(false);
+  ResetAudioTimeline();
+  SetAudioPaused(g_paused);
+  OverlayNoteClosed();
+  g_reset_clock = true;
+  host_report_breadcrumb("game menu CLOSED after %u pumps - guest resuming", frames);
+}
 
 /* Save-state browser's modal pump. The guest is FROZEN throughout: this loop
  * never calls RtlRunFrame and never calls the game's draw_ppu_frame, which is
@@ -4893,6 +4920,7 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv) 
   if (game->state_menu_hotkeys) ConfigUseStateMenuDefaults();
   ConfigUsePresentationDebugDefaults();
   if (game->in_game_launcher) ConfigUseInGameLauncherDefaults();
+  if (game->game_menu) ConfigUseGameMenuDefaults();
   /* Before parsing: default [GamepadMap] rows exist for each routed seat. */
   ConfigSetPadSeats(HostConfiguredSeats());
   ParseConfigFile(config_file);
@@ -5910,7 +5938,7 @@ error_reading:;
       continue;
     }
     if (g_paused && !g_savestate_menu_hotkey && !g_state_menu_pad_hotkey && !g_rewind_hotkey &&
-        !g_open_launcher_hotkey) {
+        !g_open_launcher_hotkey && !g_game_menu_hotkey) {
       g_present_alpha = 1;
       DrawPpuFrameWithPerf();
       snes_host_clock_reset(&video_clock, MonotonicSeconds(), g_simulation_hz, presentation_hz);
@@ -6230,6 +6258,21 @@ error_reading:;
       RunSavestateMenuLoop(&running);
       GameReset();
       continue;   /* guest was frozen: no frame to run or present */
+    }
+    if (game->game_menu && !g_netplay_session) {   /* gabbycat4 */
+      static uint32 chord_prev;
+      const uint32 chord = game->game_menu->pad_chord;
+      const bool chord_now = chord && (human & chord) == chord;
+      if (chord_now && !((chord_prev & chord) == chord)) g_game_menu_hotkey = 1;
+      chord_prev = human;
+      if (g_game_menu_hotkey && !snes_rewind_is_open() && !snes_savestate_menu_is_open()) {
+        g_game_menu_hotkey = 0;
+        game->game_menu->open();
+        RunGameMenuLoop(&running);
+        if (!running) break;
+        continue;   /* guest was frozen: no frame to run or present */
+      }
+      g_game_menu_hotkey = 0;
     }
     if (g_paused) continue;
     /* The script ticks HERE, after every path that can leave this iteration
@@ -6656,6 +6699,7 @@ static void HandleCommand(uint32 j, bool pressed) {
     case kKeys_WindowSmaller: ChangeWindowScale(-1); break;
     case kKeys_DisplayPerf: snes_osd_toggle_fps(); break;
     case kKeys_SaveStateMenu: g_savestate_menu_hotkey = 1; break;
+    case kKeys_GameMenu: if (g_game->game_menu) g_game_menu_hotkey = 1; break;
     case kKeys_Rewind: g_rewind_hotkey = 1; break;
     case kKeys_Screenshot: RequestScreenshot(); break;
     case kKeys_OpenLauncher:
