@@ -2955,6 +2955,9 @@ static void rtl_render_native(Dsp *dsp, int16 *out, int frames) {
   }
 }
 
+static volatile int g_rtl_audio_speed = 1;
+void RtlSetAudioSpeed(int k) { g_rtl_audio_speed = k < 1 ? 1 : k > 4 ? 4 : k; }
+
 void RtlRenderAudio(int16 *audio_buffer, int samples, int channels) {
   assert(channels == 2);
 
@@ -2964,7 +2967,27 @@ void RtlRenderAudio(int16 *audio_buffer, int samples, int channels) {
    * schedule a second, competing emulation clock and is what let audio drift
    * behind visuals after turbo. */
   RtlApuLock();
-  rtl_render_native(g_snes->apu->dsp, audio_buffer, samples);
+  {
+    const int k = g_rtl_audio_speed;
+    static int16 *ff_buf;
+    static int ff_cap;
+    if (k > 1 && samples * k > ff_cap) {
+      int16 *b = (int16 *)realloc(ff_buf, (size_t)samples * (size_t)k * 2 * sizeof(int16));
+      if (b) { ff_buf = b; ff_cap = samples * k; }
+    }
+    if (k > 1 && ff_buf && samples * k <= ff_cap) {
+      /* gabbycat4 fast-forward: k native frames -> one (sped-up sound) */
+      rtl_render_native(g_snes->apu->dsp, ff_buf, samples * k);
+      for (int i = 0; i < samples; i++) {
+        int32_t l = 0, r = 0;
+        for (int j = 0; j < k; j++) { l += ff_buf[(i * k + j) * 2]; r += ff_buf[(i * k + j) * 2 + 1]; }
+        audio_buffer[i * 2] = (int16)(l / k);
+        audio_buffer[i * 2 + 1] = (int16)(r / k);
+      }
+    } else {
+      rtl_render_native(g_snes->apu->dsp, audio_buffer, samples);
+    }
+  }
   /* Mix MSU-1 streaming audio on top of the S-DSP block. Inert (no-op)
    * unless a pack is armed and a track is playing. Runs under the APU
    * lock we already hold, which serialises it against MSU register

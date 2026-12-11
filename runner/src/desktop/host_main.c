@@ -4502,6 +4502,7 @@ static struct {
   int state;              /* 0 idle, 1 running, 2 finished but not yet used */
   volatile int quit;
   uint32 word;
+  int fields;             /* gabbycat4 fast-forward: guest fields this job */
   bool audio;             /* the worker produces guest audio this job */
   double seconds;         /* the last job's guest time (worker-written) */
   unsigned long long jobs, waits;
@@ -4530,7 +4531,7 @@ static int SDLCALL EmuWorkerMain(void *unused) {
     const unsigned long long steps0 = g_interp_bridge_steps,
                              replay0 = g_idle_replay_steps;
     g_audio_producer_active = g_emu.audio;   /* thread-local: this thread */
-    RtlRunFrame(g_emu.word);
+    for (int f = 0; f < g_emu.fields; ++f) RtlRunFrame(g_emu.word);
     g_audio_producer_active = false;
     g_emu.seconds = MonotonicSeconds() - t;
     s_emu_job_replayed = g_idle_replay_steps - replay0;
@@ -4538,6 +4539,20 @@ static int SDLCALL EmuWorkerMain(void *unused) {
     EMU_SEM_POST(g_emu.done);
   }
   return 0;
+}
+
+/* gabbycat4 fast-forward: how many guest fields the next shown field runs. */
+static int HostFieldsPerStep(void) {
+  int k = g_game->fields_per_step ? g_game->fields_per_step() : 1;
+  if (k < 1 || g_turbo) k = 1;
+  if (k > 4) k = 4;
+  static int last = 1;
+  if (k != last) {
+    RtlSetAudioSpeed(k);
+    fprintf(stderr, "[ff] %d guest field%s per shown field\n", k, k > 1 ? "s" : "");
+    last = k;
+  }
+  return k;
 }
 
 static bool EmuStart(uint32 word, bool audio) {
@@ -4551,6 +4566,7 @@ static bool EmuStart(uint32 word, bool audio) {
     host_report_breadcrumb("second core: guest worker thread started");
   }
   g_emu.word = word;
+  g_emu.fields = HostFieldsPerStep();
   g_emu.audio = audio;
   g_emu.state = 1;
   EMU_SEM_POST(g_emu.go);
@@ -6313,8 +6329,10 @@ error_reading:;
       emu_word = word;
       if (emu_threaded && EmuTake()) {
         /* The worker already ran this field (with the previous field's input). */
-      } else if (g_turbo || !snes_runahead_run_frame(word))
-        RtlRunFrame(word);
+      } else if (g_turbo || !snes_runahead_run_frame(word)) {
+        const int k = HostFieldsPerStep();
+        for (int f = 0; f < k; ++f) RtlRunFrame(word);
+      }
       else
         runahead_captured = true;   /* it rasterised the speculated frame */
     }

@@ -387,6 +387,9 @@ typedef struct SnesDesktopHostGame {
    * (default Ctrl+M) or the pad chord. The guest is frozen while it is open
    * (same modal pump as the save-state browser); the panel draws itself. */
   const struct SnesHostGameMenu *game_menu;
+  /* gabbycat4 fast-forward: guest fields to run for the next shown field (1 = normal,
+   * up to 4); asked on the main thread with the guest idle. The sound plays k x faster. */
+  int (*fields_per_step)(void);
 } SnesDesktopHostGame;
 
 typedef struct SnesHostGameMenu {
