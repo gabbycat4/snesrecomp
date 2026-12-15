@@ -470,6 +470,7 @@ static struct {
 } g_lt[kLayerSlots];
 static unsigned long long g_l_reallocs, g_l_slow;   /* texture (re)allocations; composes > 2 ms */
 static double g_l_compose_ms, g_l_compose_max_ms;
+static GLuint g_l_m7_prog;   /* Dec 15 MODE7 layers (0: not available) */
 static GLuint g_l_prog[3], g_l_vao, g_l_lut, g_l_scene_fbo, g_l_scene_tex,
               g_l_sprite_fbo, g_l_sprite_tex, g_l_depth;
 static int g_l_fbo_w, g_l_fbo_h;
@@ -515,9 +516,12 @@ static bool LayersInit(void) {
   #define LAYER_TEXEL "ivec2 t = (ivec2(gl_FragCoord.xy) - origin) / scale;" \
     "if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, size))) discard;"
   static const char *sprite_fs = "#version 330 core\n"
-    "uniform usampler2D tex; uniform ivec2 origin, size; uniform int scale;\n"
+    "uniform usampler2D tex; uniform ivec2 origin, size; uniform int scale; uniform float zoom;\n"
     "out uvec2 result;\n"
-    "void main(void) {" LAYER_TEXEL
+    "void main(void) {"
+    "  ivec2 t = zoom > 0.0 ? ivec2(floor((gl_FragCoord.xy - vec2(origin)) / (float(scale) * zoom)))"
+    "                       : (ivec2(gl_FragCoord.xy) - origin) / scale;"
+    "  if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, size))) discard;"
     "  uvec2 v = texelFetch(tex, t, 0).rg;"
     "  if ((v.r & 0x8000u) == 0u) discard;"
     "  result = v;"
@@ -549,6 +553,54 @@ static bool LayersInit(void) {
   g_l_prog[kSnesGpuLayerSprite] = LayerProgram(sprite_fs);
   g_l_prog[kSnesGpuLayerOverlay] = LayerProgram(overlay_fs);
   if (!g_l_prog[0] || !g_l_prog[1] || !g_l_prog[2]) return false;
+  /* MODE7 (opengl.h): map position of this output pixel from the per-line zoom
+   * (map rows interpolated between lines), then the average of the map pixels
+   * under it (box as big as the output pixel on the map, at most 2 map px). */
+  static const char *mode7_fs = "#version 330 core\n"
+    "uniform usampler2D tex; uniform sampler2D lut; uniform int scale, lines;\n"
+    "uniform ivec2 center; uniform vec2 org; uniform float t, depth;\n"
+    "out vec4 result;\n"
+    "uint word(int i) {"
+    "  uvec2 v = texelFetch(tex, ivec2((i >> 1) & 127, i >> 8), 0).rg;"
+    "  return (i & 1) != 0 ? v.g : v.r;"
+    "}\n"
+    "float zoom(int y) {"
+    "  uint a = word(0x8100 + y), b = word(0x8200 + y);"
+    "  if (a == 0u) return 0.0;"
+    "  return (b == 0u ? float(a) : mix(float(b), float(a), t)) / 4096.0;"
+    "}\n"
+    "void main(void) {"
+    "  vec2 c = gl_FragCoord.xy / float(scale), p = c - 0.5;"
+    "  if (int(c.y) >= lines || zoom(int(c.y)) == 0.0) discard;"
+    "  int y0 = clamp(int(floor(p.y)), 0, lines - 2);"
+    "  float f = p.y - float(y0), a0 = zoom(y0), a1 = zoom(y0 + 1);"
+    "  if (a0 == 0.0) a0 = a1;"
+    "  if (a1 == 0.0) a1 = a0;"
+    "  float m0 = a0 * float(y0 + 1 + center.y), m1 = a1 * float(y0 + 2 + center.y);"
+    "  float a = mix(a0, a1, f);"
+    "  vec2 m = vec2(a * (p.x + float(center.x)), m0 + (m1 - m0) * f) + 0.5 + org;"
+    "  vec2 w = clamp(vec2(a, abs(m1 - m0)) / float(scale), 0.001, 2.0);"
+    "  vec2 lo = m - 0.5 * w, hi = lo + w, i0 = floor(lo);"
+    "  vec3 sum = vec3(0.0); bool any_drawn = false;"
+    "  for (int j = 0; j < 3; ++j) {"
+    "    float wy = min(hi.y, i0.y + float(j + 1)) - max(lo.y, i0.y + float(j));"
+    "    if (wy <= 0.0) continue;"
+    "    for (int i = 0; i < 3; ++i) {"
+    "      float wx = min(hi.x, i0.x + float(i + 1)) - max(lo.x, i0.x + float(i));"
+    "      if (wx <= 0.0) continue;"
+    "      ivec2 q = (ivec2(i0) + ivec2(i, j)) & 1023;"
+    "      int tile = int(word((q.y >> 3) * 128 + (q.x >> 3)) & 255u);"
+    "      int pix = int(word(tile * 64 + (q.y & 7) * 8 + (q.x & 7)) >> 8u);"
+    "      any_drawn = any_drawn || pix != 0;"
+    "      uint k = word(0x8000 + pix) & 0x7fffu;"
+    "      sum += wx * wy * texelFetch(lut, ivec2(int(k & 255u), int(k >> 8u)), 0).rgb;"
+    "    }"
+    "  }"
+    "  if (!any_drawn) discard;"
+    "  result = vec4(sum / (w.x * w.y), 1.0);"
+    "  gl_FragDepth = (depth + 1.0) / 65537.0;"
+    "}\n";
+  g_l_m7_prog = LayerProgram(mode7_fs);   /* 0: the port draws Mode 7 itself */
   glGenVertexArrays(1, &g_l_vao);
   glGenTextures(1, &g_l_lut);
   glBindTexture(GL_TEXTURE_2D, g_l_lut);
@@ -556,7 +608,7 @@ static bool LayersInit(void) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 128, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
   g_l_ok = true;
-  fprintf(stderr, "[gpu-layers] ready\n");
+  fprintf(stderr, "[gpu-layers] ready%s\n", g_l_m7_prog ? " (mode 7 at output resolution)" : "");
   return true;
 }
 
@@ -565,6 +617,8 @@ static void LayersDestroy(void) {
   memset(g_lt, 0, sizeof g_lt);
   for (int i = 0; i < 3; ++i) if (g_l_prog[i]) glDeleteProgram(g_l_prog[i]);
   memset(g_l_prog, 0, sizeof g_l_prog);
+  if (g_l_m7_prog) glDeleteProgram(g_l_m7_prog);
+  g_l_m7_prog = 0;
   if (g_l_vao) glDeleteVertexArrays(1, &g_l_vao);
   if (g_l_lut) glDeleteTextures(1, &g_l_lut);
   if (g_l_scene_fbo) glDeleteFramebuffers(1, &g_l_scene_fbo);
@@ -645,11 +699,11 @@ static bool LayerTexture(const SnesGpuLayer *L) {
 
 static void LayerDraw(GLuint prog, const SnesGpuLayer *L, int scale, int w, int h, int composite) {
   static GLuint cached[3];
-  static GLint loc[3][8];   /* tex origin size scale composite lut target rect */
+  static GLint loc[3][9];   /* tex origin size scale composite lut target rect zoom */
   int k = prog == g_l_prog[0] ? 0 : prog == g_l_prog[1] ? 1 : 2;
   if (cached[k] != prog) {
-    static const char *names[8] = {"tex", "origin", "size", "scale", "composite", "lut", "target", "rect"};
-    for (int i = 0; i < 8; ++i) loc[k][i] = glGetUniformLocation(prog, names[i]);
+    static const char *names[9] = {"tex", "origin", "size", "scale", "composite", "lut", "target", "rect", "zoom"};
+    for (int i = 0; i < 9; ++i) loc[k][i] = glGetUniformLocation(prog, names[i]);
     cached[k] = prog;
   }
   glUseProgram(prog);
@@ -660,12 +714,39 @@ static void LayerDraw(GLuint prog, const SnesGpuLayer *L, int scale, int w, int 
   if (loc[k][4] >= 0) glUniform1i(loc[k][4], composite);
   if (loc[k][5] >= 0) glUniform1i(loc[k][5], 1);
   glUniform2f(loc[k][6], (float)w, (float)h);
+  const float zoom = k == 1 && L->zoom > 0.0f ? L->zoom : 1.0f;
+  if (loc[k][8] >= 0) glUniform1f(loc[k][8], zoom == 1.0f ? 0.0f : zoom);
   glUniform4f(loc[k][7], (float)L->x, (float)L->y,
-              (float)L->x + (float)L->width * scale, (float)L->y + (float)L->height * scale);
+              (float)L->x + (float)L->width * scale * zoom, (float)L->y + (float)L->height * scale * zoom);
   if (L->clip_x1 > L->clip_x0 && L->clip_y1 > L->clip_y0) {
     glEnable(GL_SCISSOR_TEST);
     glScissor(L->clip_x0, L->clip_y0, L->clip_x1 - L->clip_x0, L->clip_y1 - L->clip_y0);
   } else glDisable(GL_SCISSOR_TEST);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+static void LayerDrawMode7(const SnesGpuLayer *L, int scale, int w, int h) {
+  static GLuint cached;
+  static GLint loc[10];
+  if (!g_l_m7_prog || !L->mode7) return;
+  if (cached != g_l_m7_prog) {
+    static const char *names[10] = {"tex", "lut", "scale", "lines", "center", "org", "t", "depth", "target", "rect"};
+    for (int i = 0; i < 10; ++i) loc[i] = glGetUniformLocation(g_l_m7_prog, names[i]);
+    cached = g_l_m7_prog;
+  }
+  const SnesGpuMode7View *v = L->mode7;
+  glUseProgram(g_l_m7_prog);
+  glUniform1i(loc[0], 0);
+  glUniform1i(loc[1], 1);
+  glUniform1i(loc[2], scale);
+  glUniform1i(loc[3], v->lines);
+  glUniform2i(loc[4], v->center_x, v->center_y);
+  glUniform2f(loc[5], v->org_x, v->org_y);
+  glUniform1f(loc[6], v->t);
+  glUniform1f(loc[7], (float)v->depth);
+  glUniform2f(loc[8], (float)w, (float)h);
+  glUniform4f(loc[9], 0.0f, 0.0f, (float)w, (float)h);
+  glDisable(GL_SCISSOR_TEST);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
@@ -779,6 +860,8 @@ static bool LayersComposeInner(const SnesGpuLayerFrame *f) {
     const SnesGpuLayer *L = &f->layers[i];
     if (L->kind == kSnesGpuLayerScene && LayerTexture(L))
       LayerDraw(g_l_prog[kSnesGpuLayerScene], L, scale, w, h, 0);
+    else if (L->kind == kSnesGpuLayerMode7 && LayerTexture(L))
+      LayerDrawMode7(L, scale, w, h);
   }
   if (sprites) {
     SnesGpuLayer all = {0};
@@ -837,6 +920,7 @@ int snesrecomp_gpu_layers_scale(int native_w, int native_h) {
   g_l_native_w = native_w; g_l_native_h = native_h;
   return s;
 }
+int snesrecomp_gpu_layers_mode7(void) { return g_l_ok && g_l_m7_prog != 0; }
 void snesrecomp_gpu_layers_off(void) { g_l_native_w = g_l_native_h = 0; }
 void snesrecomp_gpu_layers_submit(const SnesGpuLayerFrame *frame) { g_l_frame = frame; }
 void snesrecomp_gpu_layers_stats(unsigned long long *pictures, unsigned long long *uploads,

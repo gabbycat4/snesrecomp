@@ -61,8 +61,25 @@ void OpenGLRenderer_RequestScreenshot(void);
  * The sprite layers are first resolved among themselves (rank), then the
  * winner competes with the scene at depth (bits 12-15 << 12 | 0xffe), so a
  * scene texel of the same depth (low bits 0xfff) stays in front.
- * OVERLAY layers are ARGB (alpha < 128 = transparent) and go on top. */
-enum { kSnesGpuLayerScene = 0, kSnesGpuLayerSprite = 1, kSnesGpuLayerOverlay = 2 };
+ * OVERLAY layers are ARGB (alpha < 128 = transparent) and go on top.
+ *
+ * MODE7 layers (Dec 15): a Mode 7 plane with one zoom per line and no rotation
+ * (A = D, B = C = 0), drawn per OUTPUT pixel with area sampling, so it moves
+ * by fractions of a native pixel. texels = 128 x 131 pairs = these uint16 words:
+ *   0x0000..0x7fff VRAM, 0x8000..0x80ff CGRAM,
+ *   0x8100 + y  zoom of native line y, matrix A x 16 (4096 = 1:1; 0 = not drawn),
+ *   0x8200 + y  the same for the previous field (0 = none: use this field's).
+ * Upload once per field; the view (mode7) may change every picture. Colour 0
+ * shows CGRAM 0. Only when snesrecomp_gpu_layers_mode7() is nonzero. */
+enum { kSnesGpuLayerScene = 0, kSnesGpuLayerSprite = 1, kSnesGpuLayerOverlay = 2,
+       kSnesGpuLayerMode7 = 3 };
+typedef struct SnesGpuMode7View {
+  int center_x, center_y;      /* clipped HOFS - M7X, VOFS - M7Y */
+  float org_x, org_y;          /* M7X, M7Y + the view's shift, map px (keep within +-2048) */
+  float t;                     /* zoom: 0 = previous field's, 1 = this field's */
+  int lines;                   /* native lines */
+  unsigned depth;              /* like a SCENE texel's depth */
+} SnesGpuMode7View;
 typedef struct SnesGpuLayer {
   const void *texels;          /* uint16 pairs, or uint32 ARGB for OVERLAY */
   int width, height, stride;   /* stride in texels */
@@ -71,6 +88,8 @@ typedef struct SnesGpuLayer {
   int kind;
   int x, y;                    /* top-left in output units */
   int clip_x0, clip_y0, clip_x1, clip_y1; /* output units; x1 <= x0: no clip */
+  const SnesGpuMode7View *mode7;          /* MODE7 only */
+  float zoom;                  /* SPRITE only: drawn this much bigger or smaller (0 = 1:1) */
 } SnesGpuLayer;
 typedef struct SnesGpuLayerFrame {
   int native_w, native_h, scale;  /* output = native * scale units */
@@ -90,6 +109,8 @@ typedef struct SnesGpuLayerFrame {
  * answer also makes ordinary pictures of that native size (or an exact
  * multiple) use the same on-screen placement, so the two paths line up. */
 int snesrecomp_gpu_layers_scale(int native_w, int native_h);
+/* Nonzero when MODE7 layers can be drawn (after a nonzero ..._scale()). */
+int snesrecomp_gpu_layers_mode7(void);
 /* Layers are not wanted any more (ordinary placement again). */
 void snesrecomp_gpu_layers_off(void);
 /* Use these layers instead of the pixels for the picture being drawn now
