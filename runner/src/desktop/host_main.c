@@ -4785,7 +4785,10 @@ static void TvVSyncLock(SnesHostClock *clock, bool paced_realtime, bool paced_cu
     fprintf(stderr, "[tv] VSync lock ON: fields follow the display (%.3f Hz)\n", refresh);
     lock_reported = 1;
   }
-  if (lock_prev > 0 && t > lock_prev && t - lock_prev < 1.0) { lock_sum += t - lock_prev; ++lock_n; }
+  /* Up to 0.1 s only: a longer one is a pause (the game menu, a save state), not a slow display.
+   * Dec 16: the menu open for 0.90 s made the mean of 120 pictures 24.0 ms = the lock off for
+   * the rest of the session (11 % of the pictures uneven instead of 0.4 %). */
+  if (lock_prev > 0 && t > lock_prev && t - lock_prev < 0.1) { lock_sum += t - lock_prev; ++lock_n; }
   if (lock_n == 120) {                       /* 2 s: slower than the game? */
     if (lock_sum > lock_n * period * 1.05) {
       fprintf(stderr, "[tv] VSync lock OFF: the display took %.1f ms a picture (%.1f expected) - "
