@@ -2851,12 +2851,45 @@ double RtlAudioOutputRate(void) {
   return s_render_output_rate;
 }
 
+/* gabbycat4 fast-forward: at k fields per shown field both sides move k times as many
+ * natives per burst, so the 1x cushion (2136) and the producer's limit (4096) are too close
+ * together: the ring ran dry (audio gaps) AND the guest slept for the device (late pictures).
+ * Above 1x the cushion is two shown fields at 3x and the limit sits just under the ring's end
+ * (one field of catch-up, 534, still fits; the ring itself lies inside the save states and
+ * keeps its size). g_rtl_audio_speed is what the guest produces; s_render_speed is what the
+ * consumer plays: it speeds up only once the larger cushion is there and slows down only
+ * once the surplus is played, so neither change leaves a gap or a wait. */
+#define RTL_AUDIO_FAST_TARGET 4272u
+#define RTL_AUDIO_FAST_LIMIT  7600u
+#define RTL_AUDIO_LIMIT       4096u
+static volatile int g_rtl_audio_speed = 1;
+static volatile int s_render_speed = 1;
+void RtlSetAudioSpeed(int k) { g_rtl_audio_speed = k < 1 ? 1 : k > 4 ? 4 : k; }
+uint32_t RtlAudioQueueLimit(void) {
+  return g_rtl_audio_speed > 1 || s_render_speed > 1 ? RTL_AUDIO_FAST_LIMIT : RTL_AUDIO_LIMIT;
+}
+static uint32_t rtl_audio_target(int speed) {
+  return speed > 1 ? RTL_AUDIO_FAST_TARGET : RTL_AUDIO_TARGET_NATIVES;
+}
+/* Under the APU lock, before a block of `samples` output frames. */
+static int rtl_audio_render_speed(const Dsp *dsp, int samples) {
+  const int want = g_rtl_audio_speed, now = s_render_speed;
+  const uint32_t available = dsp_available(dsp);
+  if ((now < want && !s_render_priming && available >= rtl_audio_target(want)) ||
+      (now > want && available < rtl_audio_target(want) + (uint32_t)(samples * now))) {
+    s_render_speed = want;
+    s_render_occ_ema = -1.0;
+  }
+  return s_render_speed;
+}
+
 static void rtl_render_native(Dsp *dsp, int16 *out, int frames) {
   if (frames <= 0) return;
   uint32_t available = dsp_available(dsp);
+  const double target = (double)rtl_audio_target(s_render_speed);
 
   if (s_render_priming) {
-    if (available < RTL_AUDIO_TARGET_NATIVES || s_render_fade_out) {
+    if ((double)available < target || s_render_fade_out) {
       rtl_render_wait(out, frames);
       audio_trace_on_output_priming(available);
       return;
@@ -2872,8 +2905,7 @@ static void rtl_render_native(Dsp *dsp, int16 *out, int frames) {
   if (s_render_occ_ema < 0.0) s_render_occ_ema = (double)available;
   else s_render_occ_ema += RTL_AUDIO_OCC_EMA *
                            ((double)available - s_render_occ_ema);
-  double err = (s_render_occ_ema - (double)RTL_AUDIO_TARGET_NATIVES) /
-               (double)RTL_AUDIO_TARGET_NATIVES;
+  double err = (s_render_occ_ema - target) / target;
   double servo = 1.0 + RTL_AUDIO_SERVO_GAIN * err;
   if (servo > 1.0 + RTL_AUDIO_SERVO_MAX) servo = 1.0 + RTL_AUDIO_SERVO_MAX;
   if (servo < 1.0 - RTL_AUDIO_SERVO_MAX) servo = 1.0 - RTL_AUDIO_SERVO_MAX;
@@ -2949,14 +2981,12 @@ static void rtl_render_native(Dsp *dsp, int16 *out, int frames) {
     s_render_priming = true;
     s_render_phase = 0;
     s_render_fade_out = RTL_AUDIO_FADE_FRAMES;
+    s_render_speed = 1;   /* refill to the small cushion first (gabbycat4) */
     ++s_render_underflows;
     audio_trace_on_output_underflow(available, (uint32_t)(frames - usable));
     rtl_render_wait(out + usable*2, frames - usable);
   }
 }
-
-static volatile int g_rtl_audio_speed = 1;
-void RtlSetAudioSpeed(int k) { g_rtl_audio_speed = k < 1 ? 1 : k > 4 ? 4 : k; }
 
 void RtlRenderAudio(int16 *audio_buffer, int samples, int channels) {
   assert(channels == 2);
@@ -2968,7 +2998,7 @@ void RtlRenderAudio(int16 *audio_buffer, int samples, int channels) {
    * behind visuals after turbo. */
   RtlApuLock();
   {
-    const int k = g_rtl_audio_speed;
+    const int k = rtl_audio_render_speed(g_snes->apu->dsp, samples);
     static int16 *ff_buf;
     static int ff_cap;
     if (k > 1 && samples * k > ff_cap) {

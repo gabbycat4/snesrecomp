@@ -3073,7 +3073,6 @@ static _Thread_local bool g_audio_consumer_stalled;
 static _Thread_local uint32_t g_audio_stalled_read;
 static bool g_audio_primed;  /* protected by g_audio_mutex */
 #define HOST_AUDIO_PREFILL 2136u
-#define HOST_AUDIO_HIGH_WATER 4096u
 #if SNESRECOMP_SDL3
 /* SDL3 replaced the pull callback with an SDL_AudioStream the app pushes into,
  * so the mixer needs a scratch buffer sized to whatever the stream asks for. */
@@ -3114,7 +3113,7 @@ static void HostWaitForAudioProducer(void) {
     uint32_t queued = dsp_available(g_snes->apu->dsp);
     uint32_t read = g_snes->apu->dsp->sampleRead;
     RtlApuUnlock();
-    if (queued <= HOST_AUDIO_HIGH_WATER) {
+    if (queued <= RtlAudioQueueLimit()) {
       g_audio_consumer_stalled = false;
       return;
     }

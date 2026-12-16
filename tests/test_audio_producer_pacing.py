@@ -53,6 +53,7 @@ static uint32_t ticks, delays;
 static bool consume, callback_only;
 static unsigned locked;
 #define HOST_AUDIO_HIGH_WATER 4096u
+static uint32_t RtlAudioQueueLimit(void) { return HOST_AUDIO_HIGH_WATER; } /* 1x speed */
 static void SDL_LockMutex(void *mutex) { (void)mutex; ++locked; }
 static void SDL_UnlockMutex(void *mutex) { (void)mutex; assert(locked); --locked; }
 static uint32_t dsp_available(Dsp *d) { return d->sampleWrite - d->sampleRead; }
