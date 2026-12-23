@@ -1055,7 +1055,17 @@ static void OpenGLRenderer_EndDraw(void) {
   glClear(GL_COLOR_BUFFER_BIT);
 
   if (g_glsl_shader == NULL) {
-    glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+    if (layered && layers->view_w > 0 && layers->view_h > 0) {
+      /* part of the picture over the whole place: a bigger viewport, cut at the place */
+      const double w = (double)viewport.width * layers->native_w / layers->view_w,
+                   h = (double)viewport.height * layers->native_h / layers->view_h;
+      const int below = layers->native_h - layers->view_y - layers->view_h;
+      glEnable(GL_SCISSOR_TEST);
+      glScissor(viewport.x, viewport.y, viewport.width, viewport.height);
+      glViewport((int)(viewport.x - w * layers->view_x / layers->native_w + (viewport.x ? 0.5 : -0.5)),
+                 (int)(viewport.y - h * below / layers->native_h + (viewport.y ? 0.5 : -0.5)), (int)(w + 0.5), (int)(h + 0.5));
+    } else
+      glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
     glUseProgram(g_program);
     glUniform1i(glGetUniformLocation(g_program,"exactNearest"),enhanced && !g_config.linear_filtering && !g_smooth);
     glUniform4i(glGetUniformLocation(g_program,"nearestViewport"),viewport.x,viewport.y,viewport.width,viewport.height);
@@ -1064,6 +1074,7 @@ static void OpenGLRenderer_EndDraw(void) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glBindVertexArray(g_VAO);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_SCISSOR_TEST);
   } else {
     GlslShader_Render(g_glsl_shader, &image, viewport.x, viewport.y,
                       viewport.width, viewport.height);

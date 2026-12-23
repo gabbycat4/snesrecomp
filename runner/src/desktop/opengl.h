@@ -102,6 +102,9 @@ typedef struct SnesGpuLayerFrame {
    * FFMQ uses it to make a still picture look like a moving one. */
   float soften;
   int soften_radius;
+  /* Show only this part of the picture (native pixels, y down), stretched over the
+   * whole place the picture has on the screen. view_w = 0: all of it. */
+  int view_x, view_y, view_w, view_h;
 } SnesGpuLayerFrame;
 /* Units per native pixel the presenter can draw for a native_w x native_h
  * picture now (floor of the on-screen scale, at most 8), or 0 when layers are
