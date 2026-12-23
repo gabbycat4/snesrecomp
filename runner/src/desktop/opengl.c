@@ -486,6 +486,9 @@ static bool g_smooth;   /* smooth last step to the screen, whatever [Graphics] L
 void snesrecomp_opengl_set_smooth(int on) { g_smooth = on != 0; }
 static const SnesGpuLayerFrame *g_l_frame;
 static int g_l_native_w, g_l_native_h;     /* sticky while a port uses layers */
+static SnesGpuLayerFrame g_l_last;         /* the layer picture on the screen now (place and view only) */
+static bool g_l_last_ok, g_l_keep;
+static GLuint g_l_panel_tex;
 static unsigned long long g_l_pictures, g_l_uploads, g_l_bytes;
 
 static GLuint LayerProgram(const char *fs_code) {
@@ -631,6 +634,7 @@ static void LayersDestroy(void) {
   if (g_l_soft_prog) glDeleteProgram(g_l_soft_prog);
   if (g_l_soft_fbo) glDeleteFramebuffers(1, &g_l_soft_fbo);
   if (g_l_soft_tex) glDeleteTextures(1, &g_l_soft_tex);
+  g_l_panel_tex = 0; g_l_last_ok = g_l_keep = false;
   g_l_soft_prog = g_l_soft_fbo = g_l_soft_tex = g_l_out_tex = 0; g_l_soft_w = g_l_soft_h = 0;
   g_l_vao = g_l_lut = g_l_scene_fbo = g_l_sprite_fbo = g_l_scene_tex = g_l_sprite_tex = g_l_depth = 0;
   g_l_fbo_w = g_l_fbo_h = 0; g_l_lut_version = ~0ull; g_l_tried = g_l_ok = false;
@@ -925,6 +929,10 @@ int snesrecomp_gpu_layers_scale(int native_w, int native_h) {
 int snesrecomp_gpu_layers_mode7(void) { return g_l_ok && g_l_m7_prog != 0; }
 void snesrecomp_gpu_layers_off(void) { g_l_native_w = g_l_native_h = 0; }
 void snesrecomp_gpu_layers_submit(const SnesGpuLayerFrame *frame) { g_l_frame = frame; }
+int snesrecomp_gpu_layers_kept(int field_w) {
+  return g_l_last_ok && g_l_ok && !g_glsl_shader && g_l_last.native_w > field_w;
+}
+void snesrecomp_gpu_layers_keep(void) { g_l_keep = g_l_last_ok; }
 void snesrecomp_gpu_layers_stats(unsigned long long *pictures, unsigned long long *uploads,
                                  unsigned long long *bytes) {
   if (pictures) *pictures = g_l_pictures;
@@ -941,6 +949,7 @@ void snesrecomp_gpu_layers_stats(unsigned long long *pictures, unsigned long lon
 static void OpenGLRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pitch) {
   g_hd_frame = NULL; g_hd_overlay = NULL; g_hd_overlay_pitch = 0;
   g_l_frame = NULL;
+  g_l_keep = false;
   size_t size = (size_t)width * (size_t)height;
 
   if (size > g_screen_buffer_size) {
@@ -990,7 +999,9 @@ static void OpenGLRenderer_EndDraw(void) {
   /* gabbycat4 GPU layers: while a port uses them, every picture of that
    * native size (or an exact multiple) is placed from the native size, so
    * layer pictures and ordinary pictures land on the same screen pixels. */
-  const SnesGpuLayerFrame *layers = g_l_frame;
+  const bool keep = g_l_keep;                /* the last layer picture again, the drawn pixels over it */
+  g_l_keep = false;
+  const SnesGpuLayerFrame *layers = keep ? &g_l_last : g_l_frame;
   g_l_frame = NULL;
   int place_w = g_draw_width / g_horizontal_scale, place_h = g_draw_height;
   if (g_l_native_w > 0 && g_draw_width % g_l_native_w == 0 &&
@@ -1017,10 +1028,12 @@ static void OpenGLRenderer_EndDraw(void) {
   bool enhanced = false;
   bool custom_hd = false;
   bool layered = false;
-  if (layers && LayersCompose(layers)) {
+  if (layers && (keep || LayersCompose(layers))) {
     image = (GlTextureWithSize){g_l_out_tex ? g_l_out_tex : g_l_scene_tex, g_l_fbo_w, g_l_fbo_h};
     enhanced = layered = true;
+    if (!keep) { g_l_last = *layers; g_l_last.layers = NULL; g_l_last.lut = NULL; g_l_last.count = 0; }
   }
+  g_l_last_ok = layered;
   if (!enhanced && g_config.mode7.enabled && (g_hd_surface || g_hd_frame)) {
     if (!g_hd_tried) { g_hd_gpu = SnesHdGpuCreate(); g_hd_tried = true; }
     if (g_hd_gpu && g_hd_surface)
@@ -1072,6 +1085,9 @@ static void OpenGLRenderer_EndDraw(void) {
     int filter = (g_config.linear_filtering || g_smooth) && !g_tv ? GL_LINEAR : GL_NEAREST;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    /* no colour of the opposite edge in the outermost pixels (linear filter, GL_REPEAT is the default) */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindVertexArray(g_VAO);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisable(GL_SCISSOR_TEST);
@@ -1097,6 +1113,29 @@ static void OpenGLRenderer_EndDraw(void) {
     glUseProgram(g_program); glUniform1i(glGetUniformLocation(g_program,"exactNearest"),0);
     glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glBindVertexArray(g_VAO); glDrawArrays(GL_TRIANGLE_STRIP,0,4); glDisable(GL_BLEND);
+  }
+
+  if (keep) {
+    SnesDisplayViewport vp;
+    SnesDisplayAspect_ComputeViewport(g_draw_width / g_horizontal_scale, g_draw_height, drawable_width, drawable_height,
+        SnesDisplayAspect_Clamp(g_config.display_aspect), g_config.ignore_aspect_ratio, g_tv && !g_tv_fill, &vp);
+    if (g_compute_viewport)
+      g_compute_viewport(g_draw_width / g_horizontal_scale, g_draw_height, drawable_width, drawable_height, &vp);
+    if (!g_l_panel_tex) glGenTextures(1, &g_l_panel_tex);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g_l_panel_tex);
+    const int panel_filter = (g_config.linear_filtering || g_smooth) && !g_tv ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, panel_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, panel_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_draw_width, g_draw_height, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, g_screen_buffer);
+    glViewport(vp.x, vp.y, vp.width, vp.height);
+    glUseProgram(g_program);
+    glUniform1i(glGetUniformLocation(g_program, "exactNearest"), 0);
+    glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glBindVertexArray(g_VAO); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
   }
 
   if (g_capture_frame) {

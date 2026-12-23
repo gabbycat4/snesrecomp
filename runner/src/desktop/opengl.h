@@ -119,6 +119,13 @@ void snesrecomp_gpu_layers_off(void);
 /* Use these layers instead of the pixels for the picture being drawn now
  * (between BeginDraw and EndDraw; read during EndDraw only). */
 void snesrecomp_gpu_layers_submit(const SnesGpuLayerFrame *frame);
+/* Frozen game with a panel over it (host_main.c PresentFrozenWithOverlay). When the picture
+ * now on the screen is a layer picture wider than field_w, the host's copy of the field is
+ * only its middle. kept(): is that so? keep(): call between BeginDraw and EndDraw; the last
+ * layer picture is shown again, and the drawn pixels go over it (premultiplied alpha), placed
+ * as an ordinary picture of that size. */
+int snesrecomp_gpu_layers_kept(int field_w);
+void snesrecomp_gpu_layers_keep(void);
 /* Totals since start: layer pictures, texture uploads, bytes uploaded. */
 /* gabbycat4 TV mode (host_main.c snesrecomp_tv_mode_set): whole-number scaling, nearest. */
 void snesrecomp_opengl_set_tv(int on);

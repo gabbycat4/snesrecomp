@@ -2789,7 +2789,13 @@ static void PresentFrozenWithOverlay(void) {
     return;
   }
 
-  if (g_frozen_w > 0 && g_frozen_h > 0)
+  /* gabbycat4 widescreen: the picture on the screen is wider than the field (GPU layers).
+   * Keep it, and put only the panel over it. */
+  const int keep_layers = panel && !inspector_dump && g_config.output_method == kOutputMethod_OpenGL &&
+                          snesrecomp_gpu_layers_kept(base_w);
+  if (keep_layers)
+    memset(pixel_buffer, 0, (size_t)draw_h * (size_t)pitch);
+  else if (g_frozen_w > 0 && g_frozen_h > 0)
     snes_ovl_upscale_frame(pixel_buffer, pitch, draw_w, draw_h,
                            (const uint32_t *)g_frozen_frame,
                            g_frozen_w * 4, g_frozen_w, g_frozen_h);
@@ -2810,6 +2816,25 @@ static void PresentFrozenWithOverlay(void) {
                                panel, pw, ph,
                                0, draw_h - strip_h, draw_w, strip_h);
     }
+  }
+  if (keep_layers) {
+    /* The blend above ran against black: that is a premultiplied panel. Give it its alpha. */
+    int rx = 0, ry, rw = draw_w, rh;
+    if (is_menu) {
+      rw = draw_w * ph < draw_h * pw ? draw_w : draw_h * pw / ph;
+      rh = rw * ph / pw;
+      if (rh > draw_h) { rh = draw_h; rw = rh * pw / ph; }
+      rx = (draw_w - rw) / 2; ry = (draw_h - rh) / 2;
+    } else {
+      rh = ph > 0 && ph <= draw_h / 2 ? ph : draw_h / 3;
+      ry = draw_h - rh;
+    }
+    for (int y = 0; y < rh; y++) {
+      uint32_t *row = (uint32_t *)(pixel_buffer + (size_t)(ry + y) * (size_t)pitch) + rx;
+      const uint32_t *src = panel + (size_t)(y * ph / rh) * (size_t)pw;
+      for (int x = 0; x < rw; x++) row[x] = (row[x] & 0xFFFFFFu) | (src[x * pw / rw] & 0xFF000000u);
+    }
+    snesrecomp_gpu_layers_keep();
   }
   if (!HeadlessCapture_Enabled())
     ComposeOsd(pixel_buffer, pitch, draw_w, draw_h, draw_w >= 512 ? 1 : 2);
