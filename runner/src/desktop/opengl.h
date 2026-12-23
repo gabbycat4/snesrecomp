@@ -122,5 +122,8 @@ void snesrecomp_opengl_set_tv(int on);
 /* TV mode filling the screen: no whole-number scaling (bigger; pixels of
  * slightly uneven size). Call with snesrecomp_tv_mode_set. */
 void snesrecomp_opengl_set_tv_fill(int on);
+/* Smooth (linear) last step to the screen for this session, without touching the
+ * saved LinearFiltering setting. No effect with whole-number scaling (set_tv). */
+void snesrecomp_opengl_set_smooth(int on);
 void snesrecomp_gpu_layers_stats(unsigned long long *pictures, unsigned long long *uploads,
                                  unsigned long long *bytes);

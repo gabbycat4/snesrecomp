@@ -482,6 +482,8 @@ static bool g_tv;   /* gabbycat4 TV mode: whole-number scaling, no linear filter
 static bool g_tv_fill;   /* TV mode, but fill the screen (no whole-number scaling) */
 void snesrecomp_opengl_set_tv(int on) { g_tv = on != 0; }
 void snesrecomp_opengl_set_tv_fill(int on) { g_tv_fill = on != 0; }
+static bool g_smooth;   /* smooth last step to the screen, whatever [Graphics] LinearFiltering says (not saved) */
+void snesrecomp_opengl_set_smooth(int on) { g_smooth = on != 0; }
 static const SnesGpuLayerFrame *g_l_frame;
 static int g_l_native_w, g_l_native_h;     /* sticky while a port uses layers */
 static unsigned long long g_l_pictures, g_l_uploads, g_l_bytes;
@@ -996,6 +998,11 @@ static void OpenGLRenderer_EndDraw(void) {
       g_draw_width / g_l_native_w == g_draw_height / g_l_native_h) {
     place_w = g_l_native_w; place_h = g_l_native_h;
   }
+  /* A layer picture is placed from its own size: a port may show layers wider
+   * than the pixels it handed over (widescreen: 342 layers over a 256 field). */
+  if (layers && layers->native_w > 0 && layers->native_h > 0) {
+    place_w = layers->native_w; place_h = layers->native_h;
+  }
   SnesDisplayViewport viewport;
   SnesDisplayAspect_ComputeViewport(
       place_w, place_h, drawable_width, drawable_height,
@@ -1050,9 +1057,9 @@ static void OpenGLRenderer_EndDraw(void) {
   if (g_glsl_shader == NULL) {
     glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
     glUseProgram(g_program);
-    glUniform1i(glGetUniformLocation(g_program,"exactNearest"),enhanced && !g_config.linear_filtering);
+    glUniform1i(glGetUniformLocation(g_program,"exactNearest"),enhanced && !g_config.linear_filtering && !g_smooth);
     glUniform4i(glGetUniformLocation(g_program,"nearestViewport"),viewport.x,viewport.y,viewport.width,viewport.height);
-    int filter = g_config.linear_filtering && !g_tv ? GL_LINEAR : GL_NEAREST;
+    int filter = (g_config.linear_filtering || g_smooth) && !g_tv ? GL_LINEAR : GL_NEAREST;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glBindVertexArray(g_VAO);
