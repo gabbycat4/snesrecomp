@@ -1068,6 +1068,7 @@ static void OpenGLRenderer_EndDraw(void) {
   glClear(GL_COLOR_BUFFER_BIT);
 
   if (g_glsl_shader == NULL) {
+    int split = 0, view_vp[4] = {0, 0, 0, 0};       /* output lines below the split; the view's viewport */
     if (layered && layers->view_w > 0 && layers->view_h > 0) {
       /* part of the picture over the whole place: a bigger viewport, cut at the place */
       const double w = (double)viewport.width * layers->native_w / layers->view_w,
@@ -1075,8 +1076,12 @@ static void OpenGLRenderer_EndDraw(void) {
       const int below = layers->native_h - layers->view_y - layers->view_h;
       glEnable(GL_SCISSOR_TEST);
       glScissor(viewport.x, viewport.y, viewport.width, viewport.height);
-      glViewport((int)(viewport.x - w * layers->view_x / layers->native_w + (viewport.x ? 0.5 : -0.5)),
-                 (int)(viewport.y - h * below / layers->native_h + (viewport.y ? 0.5 : -0.5)), (int)(w + 0.5), (int)(h + 0.5));
+      view_vp[0] = (int)(viewport.x - w * layers->view_x / layers->native_w + (viewport.x ? 0.5 : -0.5));
+      view_vp[1] = (int)(viewport.y - h * below / layers->native_h + (viewport.y ? 0.5 : -0.5));
+      view_vp[2] = (int)(w + 0.5); view_vp[3] = (int)(h + 0.5);
+      glViewport(view_vp[0], view_vp[1], view_vp[2], view_vp[3]);
+      if (layers->split_y > 0 && layers->split_y < layers->native_h)
+        split = (int)((double)viewport.height * (layers->native_h - layers->split_y) / layers->native_h + 0.5);
     } else
       glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
     glUseProgram(g_program);
@@ -1089,6 +1094,13 @@ static void OpenGLRenderer_EndDraw(void) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindVertexArray(g_VAO);
+    if (split) {                                      /* the lines above: the whole picture's width */
+      glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+      glScissor(viewport.x, viewport.y + split, viewport.width, viewport.height - split);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glViewport(view_vp[0], view_vp[1], view_vp[2], view_vp[3]);
+      glScissor(viewport.x, viewport.y, viewport.width, split);
+    }
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisable(GL_SCISSOR_TEST);
   } else {

@@ -105,6 +105,10 @@ typedef struct SnesGpuLayerFrame {
   /* Show only this part of the picture (native pixels, y down), stretched over the
    * whole place the picture has on the screen. view_w = 0: all of it. */
   int view_x, view_y, view_w, view_h;
+  /* With a view: only the native lines from split_y on are shown that way, the lines above it
+   * as they are (Final Fantasy II battles: the scenery is wide, the boxes below are
+   * stretched). 0: the whole picture. Use it with view_y = 0 and view_h = native_h. */
+  int split_y;
 } SnesGpuLayerFrame;
 /* Units per native pixel the presenter can draw for a native_w x native_h
  * picture now (floor of the on-screen scale, at most 8), or 0 when layers are
