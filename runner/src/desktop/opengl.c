@@ -563,7 +563,7 @@ static bool LayersInit(void) {
    * under it (box as big as the output pixel on the map, at most 2 map px). */
   static const char *mode7_fs = "#version 330 core\n"
     "uniform usampler2D tex; uniform sampler2D lut; uniform int scale, lines;\n"
-    "uniform ivec2 center; uniform vec2 org; uniform float t, depth;\n"
+    "uniform ivec2 center; uniform vec2 org; uniform float t, depth; uniform ivec3 land;\n"
     "out vec4 result;\n"
     "uint word(int i) {"
     "  uvec2 v = texelFetch(tex, ivec2((i >> 1) & 127, i >> 8), 0).rg;"
@@ -595,6 +595,15 @@ static bool LayersInit(void) {
     "      if (wx <= 0.0) continue;"
     "      ivec2 q = (ivec2(i0) + ivec2(i, j)) & 1023;"
     "      int tile = int(word((q.y >> 3) * 128 + (q.x >> 3)) & 255u);"
+    "      if (land.x != 0) {"
+    "        int ux = int(i0.x) + i, col = -1;"
+    "        if (ux < land.y) col = (ux - land.y + 384) >> 3;"
+    "        else if (ux >= land.z && ux < land.z + 384) col = 48 + ((ux - land.z) >> 3);"
+    "        if (col >= 0) {"
+    "          int e = (q.y >> 3) * 96 + col; uint two = word(0x8300 + (e >> 1));"
+    "          tile = int((e & 1) != 0 ? two >> 8u : two & 255u);"
+    "        }"
+    "      }"
     "      int pix = int(word(tile * 64 + (q.y & 7) * 8 + (q.x & 7)) >> 8u);"
     "      any_drawn = any_drawn || pix != 0;"
     "      uint k = word(0x8000 + pix) & 0x7fffu;"
@@ -733,11 +742,11 @@ static void LayerDraw(GLuint prog, const SnesGpuLayer *L, int scale, int w, int 
 
 static void LayerDrawMode7(const SnesGpuLayer *L, int scale, int w, int h) {
   static GLuint cached;
-  static GLint loc[10];
+  static GLint loc[11];
   if (!g_l_m7_prog || !L->mode7) return;
   if (cached != g_l_m7_prog) {
-    static const char *names[10] = {"tex", "lut", "scale", "lines", "center", "org", "t", "depth", "target", "rect"};
-    for (int i = 0; i < 10; ++i) loc[i] = glGetUniformLocation(g_l_m7_prog, names[i]);
+    static const char *names[11] = {"tex", "lut", "scale", "lines", "center", "org", "t", "depth", "target", "rect", "land"};
+    for (int i = 0; i < 11; ++i) loc[i] = glGetUniformLocation(g_l_m7_prog, names[i]);
     cached = g_l_m7_prog;
   }
   const SnesGpuMode7View *v = L->mode7;
@@ -750,6 +759,7 @@ static void LayerDrawMode7(const SnesGpuLayer *L, int scale, int w, int h) {
   glUniform2f(loc[5], v->org_x, v->org_y);
   glUniform1f(loc[6], v->t);
   glUniform1f(loc[7], (float)v->depth);
+  glUniform3i(loc[10], v->land_on, v->land_left, v->land_right);
   glUniform2f(loc[8], (float)w, (float)h);
   glUniform4f(loc[9], 0.0f, 0.0f, (float)w, (float)h);
   glDisable(GL_SCISSOR_TEST);

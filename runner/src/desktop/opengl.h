@@ -79,6 +79,10 @@ typedef struct SnesGpuMode7View {
   float t;                     /* zoom: 0 = previous field's, 1 = this field's */
   int lines;                   /* native lines */
   unsigned depth;              /* like a SCENE texel's depth */
+  /* Wide views need more than the 1024 px plane holds: with land_on, map px (org's terms, not wrapped) below land_left / from
+   * land_right on take their tiles from 96 more columns of tile numbers (bytes, 128 rows, from word 0x8300 on; the texture is
+   * then 155 high): 0-47 end at land_left, 48-95 start at land_right. Both multiples of 8. 0 = off. */
+  int land_on, land_left, land_right;
 } SnesGpuMode7View;
 typedef struct SnesGpuLayer {
   const void *texels;          /* uint16 pairs, or uint32 ARGB for OVERLAY */
